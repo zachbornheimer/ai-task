@@ -259,6 +259,10 @@ type VerifyResult struct {
 	// (complete only).
 	ChecksChangedAfterClaim bool               `json:"checks_changed_after_claim"`
 	CheckChanges            []task.CheckChange `json:"check_changes,omitempty"`
+	// Phases is where this run's wall time went, one entry per stage (see
+	// PhaseTiming). A slow completion names its slow stage here instead of
+	// showing one opaque total.
+	Phases []PhaseTiming `json:"phases,omitempty"`
 }
 
 // MarshalJSON adds run_results: the RunResult of every executed check, in
