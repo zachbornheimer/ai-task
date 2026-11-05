@@ -1,10 +1,12 @@
 package sqlite
 
 import (
+	"database/sql"
 	"fmt"
 	"time"
 
 	"github.com/zachbornheimer/ai-task/internal/discard"
+	"github.com/zachbornheimer/ai-task/internal/execution"
 	"github.com/zachbornheimer/ai-task/internal/fault"
 	"github.com/zachbornheimer/ai-task/internal/process"
 	"github.com/zachbornheimer/ai-task/internal/project"
@@ -47,14 +49,22 @@ type NewRun struct {
 	Owner process.Owner
 }
 
-// Reasons a running run is closed without a result. Both begin with
-// AbandonedPrefix, which readers use to tell a lost verifier from a failed
-// check; an abandoned run never counts toward the attempt budget.
-const AbandonedPrefix = "abandoned:"
+// Reasons a running run is closed without a result. Both openers mark a
+// lost verifier (a dead process) as opposed to a failed check, and the
+// attempt reaper in ReconcileRuns matches them: an abandoned or
+// interrupted run never counts toward the attempt budget, and its
+// attempt may be reaped once its lease expires.
+const (
+	AbandonedPrefix   = "abandoned:"
+	InterruptedPrefix = "interrupted:"
+)
 
 const (
-	abandonedOwnerGone   = AbandonedPrefix + " the verifying process (pid %d) is gone"
-	abandonedNoHeartbeat = AbandonedPrefix + " the verifying process stopped sending heartbeats"
+	abandonedOwnerGone    = AbandonedPrefix + " the verifying process (pid %d) is gone"
+	abandonedNoHeartbeat  = AbandonedPrefix + " the verifying process stopped sending heartbeats"
+	runInterruptedLease   = InterruptedPrefix + " the verifying attempt lease expired before the run finished"
+	runInterruptedAttempt = InterruptedPrefix + " the attempt ended or its lease expired before the diagnostic run finished"
+	runInterruptedEpic    = InterruptedPrefix + " the epic verifier died before the run finished; the epic will be verified again"
 )
 
 // InsertRun records a verification run.
@@ -142,6 +152,88 @@ func (t *Tx) LatestRunID(submissionID int64) (int64, error) {
 		return 0, nil
 	}
 	return id, wrapInternal(err, "latest run")
+}
+
+// VerifyFence is the one guarded read of a final run: the token's
+// attempt with its task's current generation (authority), the task's
+// completion facts (contract revision, policy, archive state, unmet
+// prerequisites, newest submission), and the submission's newest run
+// with its status. The per-check fence and the finalization transaction
+// both read it, so no completion path pays a round trip for a fact it
+// already holds.
+type VerifyFence struct {
+	Attempt            execution.Attempt
+	CurrentSeq         int
+	ContractRev        int
+	ArchivedAt         *time.Time
+	Policy             verification.Policy
+	LatestSubmissionID int64
+	UnmetRequires      int
+	LatestRunID        int64
+	LatestRunStatus    RunStatus
+}
+
+// VerifyFence resolves the digest's attempt and its task's completion
+// facts in one statement. An unknown digest is reported exactly as
+// AttemptByDigest reports it.
+func (t *Tx) VerifyFence(digest string, submissionID int64) (VerifyFence, error) {
+	var f VerifyFence
+	var started, expires, leaseMS int64
+	var ended, archived, runID nullInt
+	var policy string
+	var reason, runStatus sql.NullString
+	err := t.tx.QueryRowContext(t.ctx, `SELECT a.id, a.task_id, a.seq, a.started_at, a.lease_expires_at, a.ended_at, a.end_reason, a.workspace_path, a.workspace_branch, a.lease_ms, tk.current_attempt_seq,
+		tk.contract_rev, tk.archived_at, tk.policy_json, tk.latest_submission_id,
+		(SELECT count(*) FROM task_dependencies d JOIN tasks r ON r.id = d.requires_id WHERE d.task_id = tk.id AND r.completed_at IS NULL),
+		vr.id, vr.status
+		FROM execution_attempts a
+		JOIN tasks tk ON tk.id = a.task_id
+		LEFT JOIN verification_runs vr ON vr.id = (SELECT id FROM verification_runs WHERE submission_id = ? ORDER BY id DESC LIMIT 1)
+		WHERE a.token_digest = ?`, submissionID, digest).
+		Scan(&f.Attempt.ID, &f.Attempt.TaskID, &f.Attempt.Seq, &started, &expires, &ended, &reason, &f.Attempt.WorkspacePath, &f.Attempt.WorkspaceBranch, &leaseMS, &f.CurrentSeq,
+			&f.ContractRev, &archived, &policy, &f.LatestSubmissionID, &f.UnmetRequires,
+			&runID, &runStatus)
+	if isNoRows(err) {
+		return f, fault.New(fault.CodeInvalidSession, "unknown session token")
+	}
+	if err != nil {
+		return f, wrapInternal(err, "verify fence")
+	}
+	f.Attempt.StartedAt = fromMS(started)
+	f.Attempt.LeaseExpiresAt = fromMS(expires)
+	f.Attempt.Lease = time.Duration(leaseMS) * time.Millisecond
+	f.Attempt.EndedAt = nullMS(ended)
+	f.Attempt.EndReason = execution.EndReason(reason.String)
+	f.ArchivedAt = nullMS(archived)
+	f.LatestRunID = runID.Int64
+	f.LatestRunStatus = RunStatus(runStatus.String)
+	if f.Policy, err = verification.Parse([]byte(policy)); err != nil {
+		return f, wrapInternal(err, "decode task policy")
+	}
+	return f, nil
+}
+
+// RunningCompleteRun returns the attempt's newest `complete` run that is
+// still running (0 when none is).
+func (t *Tx) RunningCompleteRun(attemptID int64) (int64, error) {
+	var id int64
+	err := t.tx.QueryRowContext(t.ctx, `SELECT id FROM verification_runs WHERE attempt_id = ? AND mode = 'complete' AND status = 'running' ORDER BY id DESC LIMIT 1`, attemptID).Scan(&id)
+	if isNoRows(err) {
+		return 0, nil
+	}
+	return id, wrapInternal(err, "running complete run")
+}
+
+// CloseRunIfRunning closes a run that is still running, leaving a run that
+// already finished untouched. It reports whether this call closed the run;
+// the closer's status and summary are final.
+func (t *Tx) CloseRunIfRunning(runID int64, status RunStatus, summary string, now time.Time) (bool, error) {
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = ?, summary = ?, finished_at = ? WHERE id = ? AND status = 'running'`, status, summary, ms(now), runID)
+	if err != nil {
+		return false, wrapInternal(err, "close verification run")
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // Submissions lists every submission of a task, oldest first, each with its
@@ -253,12 +345,13 @@ func (t *Tx) EvidenceForRun(runID int64) ([]verification.Evidence, error) {
 }
 
 // ReconcileRuns closes final runs whose owning attempt's lease has expired
-// (the verifying process is gone), and closes group runs
-// whose job lease expired. Returns how many
-// rows changed.
+// (the verifying process is gone), closes group runs whose job lease
+// expired, and ends the attempt of a verifier that died mid-run: one
+// whose lease expired and whose run reconciliation concluded dead.
+// Returns how many rows changed.
 func (t *Tx) ReconcileRuns(now time.Time) (int64, error) {
-	res, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', finished_at = ?, summary = 'interrupted: the verifying attempt lease expired before the run finished'
-		WHERE status = 'running' AND mode = 'complete' AND attempt_id IN (SELECT id FROM execution_attempts WHERE lease_expires_at <= ?)`, ms(now), ms(now))
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', finished_at = ?, summary = ?
+		WHERE status = 'running' AND mode = 'complete' AND attempt_id IN (SELECT id FROM execution_attempts WHERE lease_expires_at <= ?)`, ms(now), runInterruptedLease, ms(now))
 	if err != nil {
 		return 0, wrapInternal(err, "reconcile final runs")
 	}
@@ -283,8 +376,8 @@ func (t *Tx) ReconcileRuns(now time.Time) (int64, error) {
 	n += nH
 	// Diagnostic runs whose attempt ended or expired while they were
 	// recorded running: the process is gone; close them (no task failure).
-	resD, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', finished_at = ?, summary = 'interrupted: the attempt ended or its lease expired before the diagnostic run finished'
-		WHERE status = 'running' AND mode IN ('proof', 'regression') AND attempt_id IN (SELECT id FROM execution_attempts WHERE ended_at IS NOT NULL OR lease_expires_at <= ?)`, ms(now), ms(now))
+	resD, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', finished_at = ?, summary = ?
+		WHERE status = 'running' AND mode IN ('proof', 'regression') AND attempt_id IN (SELECT id FROM execution_attempts WHERE ended_at IS NOT NULL OR lease_expires_at <= ?)`, ms(now), runInterruptedAttempt, ms(now))
 	if err != nil {
 		return 0, wrapInternal(err, "reconcile diagnostic runs")
 	}
@@ -293,8 +386,8 @@ func (t *Tx) ReconcileRuns(now time.Time) (int64, error) {
 	// An epic (group-mode) run whose verifier died is closed as an error, so
 	// the epic reads as pending again and the next worker reruns it; it
 	// must run before the jobs below are marked interrupted.
-	res4, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', finished_at = ?, summary = 'interrupted: the epic verifier died before the run finished; the epic will be verified again'
-		WHERE status = 'running' AND mode = 'group' AND job_id IN (SELECT id FROM verification_jobs WHERE status = 'running' AND lease_expires_at <= ?)`, ms(now), ms(now))
+	res4, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', finished_at = ?, summary = ?
+		WHERE status = 'running' AND mode = 'group' AND job_id IN (SELECT id FROM verification_jobs WHERE status = 'running' AND lease_expires_at <= ?)`, ms(now), runInterruptedEpic, ms(now))
 	if err != nil {
 		return 0, wrapInternal(err, "reconcile epic runs")
 	}
@@ -308,7 +401,23 @@ func (t *Tx) ReconcileRuns(now time.Time) (int64, error) {
 		return 0, wrapInternal(err, "reconcile jobs")
 	}
 	n3, _ := res3.RowsAffected()
-	return n + n3, nil
+	// A verifier that died mid-run leaves two orphans: the run, closed above
+	// as interrupted or abandoned, and its attempt, which nothing ends.
+	// End that attempt too, with the same end reason ResetAttempts gives a
+	// dead attempt (EndReleased — no reason exists for "the verifying
+	// process died", and the worker is gone for good). A plain expired
+	// claim keeps its first-class `interrupted` state: only an attempt
+	// whose run reconciliation concluded dead is reaped, never one whose
+	// lease is still live.
+	resA, err := t.tx.ExecContext(t.ctx, `UPDATE execution_attempts SET ended_at = ?, end_reason = ?
+		WHERE ended_at IS NULL AND lease_expires_at <= ?
+		  AND EXISTS (SELECT 1 FROM verification_runs r WHERE r.attempt_id = execution_attempts.id AND r.status = 'error' AND (r.summary LIKE ? OR r.summary LIKE ?))`,
+		ms(now), execution.EndReleased, ms(now), InterruptedPrefix+"%", AbandonedPrefix+"%")
+	if err != nil {
+		return 0, wrapInternal(err, "end attempts of dead verifiers")
+	}
+	nA, _ := resA.RowsAffected()
+	return n + n3 + nA, nil
 }
 
 // abandonRunsOfGoneOwners closes running runs whose recorded owner process

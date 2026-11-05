@@ -22,7 +22,7 @@ import (
 func init() {
 	register("claim", "claim work: atask claim [REF] [--wait] | atask claim --group REF [--wait] | atask claim renew [token|-] | atask claim release [token|-] [--note ..] [--failed]", runClaim)
 	register("log", "record progress under the current session: atask log --done .. --next .. --learned .. --note ..", runLog)
-	register("verify", "run checks under the current session: atask verify proof|regression|complete", runVerify)
+	register("verify", "run checks under the current session: atask verify proof|regression|complete, or close a wedged run: atask verify cancel [token]", runVerify)
 }
 
 // token resolves a REQUIRED session token: a positional argument, "-" for
@@ -317,12 +317,13 @@ func runVerify(ctx context.Context, c *ctxt, args []string) error {
 		}
 	}
 	if len(c.args) < 1 {
-		return usage("verify needs a mode: `atask verify proof`, `atask verify regression`, `atask verify complete`, or `atask verify complete GROUP`")
+		return usage("verify needs a mode: `atask verify proof`, `atask verify regression`, `atask verify complete`, `atask verify complete GROUP`, or `atask verify cancel`")
 	}
-	if c.args[0] == string(verification.ModeComplete) && len(c.args) == 2 {
-		if handled, err := c.verifyGroup(ctx, c.args[1]); handled {
-			return err
+	if c.args[0] == "cancel" {
+		if *reverify {
+			return usage("--reverify applies to `verify complete` only")
 		}
+		return runVerifyCancel(ctx, c, c.args[1:])
 	}
 	mode, err := verification.ParseMode(c.args[0])
 	if err != nil {
@@ -345,6 +346,25 @@ func runVerify(ctx context.Context, c *ctxt, args []string) error {
 	default:
 		res, err = e.Verify(ctx, tok, mode)
 	}
+	if err != nil {
+		return err
+	}
+	return c.emit(res, func(w io.Writer) { renderVerify(w, res) })
+}
+
+// runVerifyCancel closes the caller's live `verify complete` run: the
+// escape hatch for a verification that wedged. It shares verify's token
+// resolution and rendering.
+func runVerifyCancel(ctx context.Context, c *ctxt, args []string) error {
+	tok, err := c.token(ctx, args)
+	if err != nil {
+		return err
+	}
+	e, err := c.engine(ctx)
+	if err != nil {
+		return err
+	}
+	res, err := e.CancelVerify(ctx, tok)
 	if err != nil {
 		return err
 	}

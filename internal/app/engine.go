@@ -90,6 +90,10 @@ type Engine struct {
 
 	// faults is the crash-injection seam used by tests (see fault()).
 	faults func(point string) error
+
+	// prunes joins detached prune work handed off by completed runs
+	// (see prune.go).
+	prunes pruneTracker
 }
 
 // Open opens the store and applies migrations.
@@ -146,8 +150,13 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	}, nil
 }
 
-// Close releases the store.
-func (e *Engine) Close() error { return e.store.Close() }
+// Close joins detached prune work, then releases the store. The wait is
+// unbounded but so is a prune: local directory removal bounded by the
+// workspace manager's own work, so no timeout policy is invented here.
+func (e *Engine) Close() error {
+	e.prunes.wait()
+	return e.store.Close()
+}
 
 // Path returns the database path in use.
 func (e *Engine) Path() string { return e.store.Path() }
