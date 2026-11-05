@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,13 +51,20 @@ func (e *Engine) Verify(ctx context.Context, token execution.Token, mode verific
 	var res VerifyResult
 	var err error
 	if mode == verification.ModeComplete {
-		res, err = e.verifyComplete(ctx, token)
+		// timer is where the run's wall time went; verifyComplete fills
+		// the snapshot, checks, cleanup, record and prune stages, and
+		// the on-complete actions are timed here after the run returned.
+		timer := newPhaseTimer()
+		res, err = e.verifyComplete(ctx, token, timer)
 		if err == nil && res.Completed {
+			stop := timer.start("actions")
 			err = e.attachActions(ctx, token, &res)
+			stop()
 		}
 		if err == nil {
 			err = e.attachCheckChanges(ctx, token, &res)
 		}
+		res.Phases = timer.result()
 	} else {
 		res, err = e.verifyDiagnostic(ctx, token, mode)
 	}
@@ -189,6 +197,14 @@ func (e *Engine) verifyDiagnostic(ctx context.Context, token execution.Token, mo
 // skipped) the regression checks on a fresh snapshot. Nothing a task check
 // leaves behind can be the reason a regression check passes.
 func (e *Engine) runSuites(ctx context.Context, mgr workspace.Manager, revision string, policy verification.Policy, runID int64, fence func(*sqlite.Tx) error, t task.Task, proj project.Project, workDir string) ([]verification.Evidence, error) {
+	return e.runSuitesTimed(ctx, mgr, revision, policy, runID, fence, t, proj, workDir, nil)
+}
+
+// runSuitesTimed is runSuites reporting its stage costs into timer:
+// snapshot covers materializing each category's snapshot, checks each
+// suite, and cleanup the snapshots' removal. A nil timer records nothing,
+// which is how group verification runs the suites without phases.
+func (e *Engine) runSuitesTimed(ctx context.Context, mgr workspace.Manager, revision string, policy verification.Policy, runID int64, fence func(*sqlite.Tx) error, t task.Task, proj project.Project, workDir string, timer *phaseTimer) ([]verification.Evidence, error) {
 	var out []verification.Evidence
 	inPlace := proj.Rootless()
 	var changed []string
@@ -203,13 +219,19 @@ func (e *Engine) runSuites(ctx context.Context, mgr workspace.Manager, revision 
 		dir, cleanup := workDir, func() {}
 		if !inPlace {
 			var err error
+			stop := timer.start("snapshot")
 			dir, cleanup, err = mgr.Snapshot(ctx, revision)
+			stop()
 			if err != nil {
 				return nil, err
 			}
 		}
+		stop := timer.start("checks")
 		ev, err := e.runChecks(ctx, dir, taskPolicy, runID, revision, fence, taskOpts)
+		stop()
+		stop = timer.start("cleanup")
 		cleanup()
+		stop()
 		out = append(out, ev...)
 		if err != nil {
 			return out, err
@@ -231,15 +253,23 @@ func (e *Engine) runSuites(ctx context.Context, mgr workspace.Manager, revision 
 		return append(out, ev...), err
 	}
 	if inPlace {
+		stop := timer.start("checks")
 		ev, err := e.runChecks(ctx, workDir, regPolicy, runID, revision, fence, regOpts)
+		stop()
 		return append(out, ev...), err
 	}
+	stop := timer.start("snapshot")
 	dir, cleanup, err := mgr.Snapshot(ctx, revision)
+	stop()
 	if err != nil {
 		return out, err
 	}
+	stop = timer.start("checks")
 	ev, err := e.runChecks(ctx, dir, regPolicy, runID, revision, fence, regOpts)
+	stop()
+	stop = timer.start("cleanup")
 	cleanup()
+	stop()
 	return append(out, ev...), err
 }
 
@@ -404,9 +434,11 @@ type finalRun struct {
 	// checkCtx is canceled by the heartbeat when authority is lost, so
 	// check processes never outlive the claim.
 	checkCtx context.Context
+	// timer accumulates the run's stage costs for the result's Phases.
+	timer *phaseTimer
 }
 
-func (e *Engine) verifyComplete(ctx context.Context, token execution.Token) (VerifyResult, error) {
+func (e *Engine) verifyComplete(ctx context.Context, token execution.Token, timer *phaseTimer) (VerifyResult, error) {
 	// Idempotent acknowledgement of an already-committed completion.
 	if res, ok, err := e.replayCompletion(ctx, token); err != nil || ok {
 		return res, err
@@ -432,7 +464,7 @@ func (e *Engine) verifyComplete(ctx context.Context, token execution.Token) (Ver
 		}
 		revision = st.Revision
 	}
-	fr := finalRun{prepared: p, token: token, revision: revision, contractRev: p.rec.Task.ContractRev, regressionID: (verification.Policy{Regression: p.policy.Regression}).Digest()}
+	fr := finalRun{prepared: p, token: token, revision: revision, contractRev: p.rec.Task.ContractRev, regressionID: (verification.Policy{Regression: p.policy.Regression}).Digest(), timer: timer}
 	now := e.now()
 	err = e.store.Write(ctx, func(tx *sqlite.Tx) error {
 		if _, err := e.touch(tx, token, now); err != nil {
@@ -474,18 +506,12 @@ func (e *Engine) verifyComplete(ctx context.Context, token execution.Token) (Ver
 // finalizes. It is used by the single-task path; cohorts have their own.
 func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, error) {
 	res := VerifyResult{TaskID: fr.rec.Task.ID, Mode: verification.ModeComplete, RunID: fr.runID, Revision: fr.revision, SubmissionID: fr.submission, LogDir: e.runLogDir(fr.proj.ID, fr.runID)}
+	// fence guards every write of this run: one statement returns the
+	// token's authority, the submission's newest run and the task's
+	// completion facts, and refusing on any of them keeps each guard.
 	fence := func(tx *sqlite.Tx) error {
-		if _, err := e.authorize(tx, fr.token, e.now()); err != nil {
-			return err
-		}
-		latest, err := tx.LatestRunID(fr.submission)
-		if err != nil {
-			return err
-		}
-		if latest != fr.runID {
-			return fault.New(fault.CodeInvalidSession, "run %d superseded", fr.runID)
-		}
-		return nil
+		_, err := e.fenceRow(tx, fr, e.now())
+		return err
 	}
 	// fail records why the run did not complete. Only a genuine failed
 	// proof counts against the attempt (once per attempt, fenced to the
@@ -493,6 +519,7 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 	// as last_error so the next attempt and humans can see them.
 	failAs := func(class failureClass, status sqlite.RunStatus, code fault.Code, summary string, evidence []verification.Evidence) (VerifyResult, error) {
 		now := e.now()
+		stop := fr.timer.start("record")
 		_ = e.store.Write(ctx, func(tx *sqlite.Tx) error {
 			if err := tx.FinishRun(fr.runID, status, summary, now); err != nil {
 				return err
@@ -503,8 +530,10 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 			}
 			return tx.SetLastError(fr.rec.Task.ID, fr.attempt.ID, string(code)+": "+summary, now)
 		})
+		stop()
 		res.Evidence, res.Summary = evidence, summary
 		res.Status = e.statusOf(ctx, fr.rec.Task.ID)
+		res.Phases = fr.timer.result()
 		switch {
 		case code == fault.CodeCheckFailed && class != classAttempt:
 			// a check ran out of budget: message set by the caller
@@ -532,13 +561,18 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 	}
 	// Immutable inputs: detached snapshots of the submitted revision, one
 	// per check category.
-	evidence, err := e.runSuites(checkCtx, mgr, fr.revision, fr.policy, fr.runID, fence, fr.rec.Task, fr.proj, fr.attempt.WorkspacePath)
+	evidence, err := e.runSuitesTimed(checkCtx, mgr, fr.revision, fr.policy, fr.runID, fence, fr.rec.Task, fr.proj, fr.attempt.WorkspacePath, fr.timer)
 	if err != nil && fault.CodeOf(err) == fault.CodeNotReady && len(evidence) == 0 {
 		return fail(sqlite.RunError, fault.CodeNotReady, err.Error(), nil)
 	}
 	if err != nil {
 		res.Evidence = evidence
-		_ = e.store.Write(ctx, func(tx *sqlite.Tx) error { return tx.FinishRun(fr.runID, sqlite.RunError, err.Error(), e.now()) })
+		res.Phases = fr.timer.result()
+		if !errors.Is(err, errRunClosed) {
+			// A run closed by its canceler or the reaper already carries its
+			// final status and summary; nothing overwrites them.
+			_ = e.store.Write(ctx, func(tx *sqlite.Tx) error { return tx.FinishRun(fr.runID, sqlite.RunError, err.Error(), e.now()) })
+		}
 		return res, err
 	}
 	verdict := verification.Judge(fr.policy, evidence)
@@ -558,27 +592,39 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 		res.Status = task.StatusComplete
 		res.Summary = verdict.Summary
 		res.Message = "task complete; claim ended"
+		res.Phases = fr.timer.result()
 		return res, nil
 	}
 	// refused maps a finalization refusal (changed contract, lost
 	// authority, ...) to the caller's error.
 	refused := func(err error) (VerifyResult, error) {
+		if errors.Is(err, errRunClosed) {
+			// The run was closed while it finalized; its closer already
+			// wrote the run's final status and summary, so nothing is
+			// recorded here and the attempt is not charged.
+			res.Evidence, res.Phases = evidence, fr.timer.result()
+			return res, err
+		}
 		if fault.IsInternal(err) {
 			return res, err
 		}
 		return fail(sqlite.RunFailed, fault.CodeOf(err), err.Error(), evidence)
 	}
 	if err := e.fault("final:after-checks"); err != nil {
+		res.Phases = fr.timer.result()
 		return res, err
 	}
 	// One transaction re-checks everything completion depends on and
-	// records it.
+	// records it: the fenced read serves the recheck, and the evidence
+	// this run committed is judged in hand instead of re-read.
 	now := e.now()
+	stop := fr.timer.start("record")
 	err = e.store.Write(ctx, func(tx *sqlite.Tx) error {
-		if err := fence(tx); err != nil {
+		f, err := e.fenceRow(tx, fr, now)
+		if err != nil {
 			return err
 		}
-		if _, err := e.recheckForCompletion(tx, spec, fr.revision); err != nil {
+		if err := completionGuards(f, spec, fr.revision, evidence); err != nil {
 			return err
 		}
 		if err := tx.FinishRun(fr.runID, sqlite.RunPassed, verdict.Summary, now); err != nil {
@@ -589,12 +635,86 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 		}
 		return tx.EndAttempt(fr.attempt.ID, execution.EndFinished, now)
 	})
+	stop()
 	if err != nil {
 		return refused(err)
 	}
-	// The task is done: its quarantined directories are history.
-	_, _ = mgr.Prune(ctx, string(fr.rec.Task.ID), true)
+	// The task is done: its quarantined directories are history. The
+	// removal is handed off — the caller already has its result — so the
+	// promise is that the directories are gone before Engine.Close
+	// returns, not before this call does; Close joins the work. The prune
+	// uses only the workspace manager and a request-independent context,
+	// never the store.
+	stop = fr.timer.start("prune")
+	pruneCtx, taskID := context.WithoutCancel(ctx), string(fr.rec.Task.ID)
+	e.prunes.detach(func() { _, _ = mgr.Prune(pruneCtx, taskID, true) })
+	stop()
 	return done()
+}
+
+// errRunClosed marks a run that a cancel (CancelVerify) or the reaper
+// (ReconcileRuns) closed while its checks were still executing. The closer
+// already wrote that run's final status and summary; nothing overwrites
+// them, and the aborted run is not charged against the attempt.
+var errRunClosed = errors.New("verification run closed")
+
+func runClosed(runID int64) error {
+	return fault.Wrap(errRunClosed, fault.CodeConflict, "run %d was closed while its checks ran (canceled or reaped); nothing was recorded", runID)
+}
+
+// fenceRow is the one guarded read of a final run, shared by the
+// per-check fence and the finalization transaction: the token's
+// authority, the submission's newest run, and the task's completion
+// facts, so no completion path pays a round trip for a fact it holds.
+func (e *Engine) fenceRow(tx *sqlite.Tx, fr finalRun, now time.Time) (sqlite.VerifyFence, error) {
+	f, err := tx.VerifyFence(fr.token.Digest(), fr.submission)
+	if err != nil {
+		return f, err
+	}
+	if err := execution.Authorize(f.Attempt, f.CurrentSeq, now); err != nil {
+		if f.Attempt.Seq != f.CurrentSeq {
+			// the same superseded-session hint authorize gives
+			err = e.withStaleWorktreeHint(tx, f.Attempt, err)
+		}
+		return f, err
+	}
+	if f.LatestRunID != fr.runID {
+		return f, fault.New(fault.CodeInvalidSession, "run %d superseded", fr.runID)
+	}
+	if f.LatestRunStatus != sqlite.RunRunning {
+		return f, runClosed(fr.runID)
+	}
+	return f, nil
+}
+
+// completionGuards re-checks, from the fenced read, everything the
+// completion depends on: prerequisites, contract, regression policy,
+// archive state and the submission pointer, then the proof itself. The
+// evidence rows this run committed are in hand — a run has one writer —
+// so they are judged directly instead of re-read from storage.
+func completionGuards(f sqlite.VerifyFence, spec completionSpec, final string, evidence []verification.Evidence) error {
+	switch {
+	case f.UnmetRequires > 0:
+		return fault.New(fault.CodeNotReady, "%s: a prerequisite became incomplete during verification", f.Attempt.TaskID)
+	case f.ContractRev != spec.contractRev:
+		return fault.New(fault.CodeConflict, "%s: the task contract changed during verification; verify again", f.Attempt.TaskID)
+	case (verification.Policy{Regression: f.Policy.Regression}).Digest() != spec.regression:
+		return fault.New(fault.CodeConflict, "%s: the task regression policy changed during verification; verify again", f.Attempt.TaskID)
+	case f.ArchivedAt != nil:
+		return fault.New(fault.CodeConflict, "%s was archived during verification", f.Attempt.TaskID)
+	case f.LatestSubmissionID != spec.submission:
+		return fault.New(fault.CodeConflict, "%s was resubmitted during verification", f.Attempt.TaskID)
+	}
+	var onFinal []verification.Evidence
+	for i := range evidence {
+		if evidence[i].Revision == final {
+			onFinal = append(onFinal, evidence[i])
+		}
+	}
+	if v := verification.Judge(spec.policy, onFinal); !v.Passed {
+		return fault.New(fault.CodeCheckFailed, "stored evidence does not prove revision %s: %s", short(final), v.Summary)
+	}
+	return nil
 }
 
 // replayCompletion returns the committed result when the token's attempt

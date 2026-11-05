@@ -118,8 +118,18 @@ func TestPruneWorkspaces(t *testing.T) {
 	b := f.add("b")
 	sb := f.claim(string(b))
 	f.complete(sB)
-	if _, err := os.Stat(sB.QuarantinedWorkspace); !os.IsNotExist(err) {
-		t.Fatal("completion did not remove the quarantined directory")
+	// The prune is detached: the promise is that the quarantine is gone
+	// before Engine.Close returns, not before the completion returns, so
+	// the fact is awaited, not assumed.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(sB.QuarantinedWorkspace); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("completion did not remove the quarantined directory %s", sB.QuarantinedWorkspace)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	res, err := f.e.PruneWorkspaces(f.ctx, f.proj.ID)
 	if err != nil {
