@@ -173,19 +173,23 @@ type rebindTx struct {
 }
 
 func (r rebindTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	observe(q)
 	return r.tx.ExecContext(ctx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 
 func (r rebindTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	observe(q)
 	return r.tx.QueryContext(ctx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 
 func (r rebindTx) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	observe(q)
 	return r.tx.QueryRowContext(ctx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 
 // insertID runs an INSERT and reports the row id it allocated.
 func (r rebindTx) insertID(ctx context.Context, q string, args ...any) (int64, error) {
+	observe(q)
 	return r.d.insertID(ctx, r.tx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 

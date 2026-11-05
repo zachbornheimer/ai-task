@@ -210,7 +210,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	sort.Strings(names)
 	// The migrations table itself is created idempotently outside the loop.
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)`); err != nil {
+	const createLedger = `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)`
+	observe(createLedger)
+	if _, err := s.db.ExecContext(ctx, createLedger); err != nil {
 		return fault.WrapInternal(err, "create schema_migrations")
 	}
 	return s.Write(ctx, func(tx *Tx) error {
@@ -260,7 +262,9 @@ func (s *Store) migrate(ctx context.Context) error {
 // schema is only ever created from scratch by sync or first use, so a
 // recorded version means it is current.
 func (s *Store) migratePostgres(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)`); err != nil {
+	const createLedger = `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)`
+	observe(createLedger)
+	if _, err := s.db.ExecContext(ctx, createLedger); err != nil {
 		return fault.WrapInternal(err, "create schema_migrations")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -274,16 +278,21 @@ func (s *Store) migratePostgres(ctx context.Context) error {
 		}
 	}()
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version = $1`, pgSchemaVersion).Scan(&n); err != nil {
+	const countApplied = `SELECT count(*) FROM schema_migrations WHERE version = $1`
+	observe(countApplied)
+	if err := tx.QueryRowContext(ctx, countApplied, pgSchemaVersion).Scan(&n); err != nil {
 		_ = tx.Rollback()
 		return fault.WrapInternal(err, "read schema_migrations")
 	}
 	if n == 0 {
+		observe(postgresSchema)
 		if _, err := tx.ExecContext(ctx, postgresSchema); err != nil {
 			_ = tx.Rollback()
 			return fault.WrapInternal(err, "apply postgres schema")
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)`, pgSchemaVersion, "postgres_schema.sql", time.Now().UnixMilli()); err != nil {
+		const recordSchema = `INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)`
+		observe(recordSchema)
+		if _, err := tx.ExecContext(ctx, recordSchema, pgSchemaVersion, "postgres_schema.sql", time.Now().UnixMilli()); err != nil {
 			_ = tx.Rollback()
 			return fault.WrapInternal(err, "record postgres schema")
 		}
