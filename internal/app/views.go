@@ -200,6 +200,8 @@ type PlanSnapshot struct {
 	Tasks    []TaskView  `json:"tasks"`
 	Groups   []GroupView `json:"groups"`
 	Summary  Summary     `json:"summary"`
+	// Truncated reports that a Limit dropped matching rows.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // Session is what Claim returns: the only place a token is ever emitted.
@@ -321,12 +323,56 @@ func (e *Engine) buildView(tx *sqlite.Tx, r sqlite.Record, p project.Project, no
 	if full {
 		depth = viewFull
 	}
-	return e.buildViewDepth(tx, r, p, now, depth, head)
+	return e.buildViewDepth(tx, r, p, now, depth, head, nil)
+}
+
+// viewBatch is the set-based preload of one listing: the neighbor
+// records, requirement ids, and check changes every listed row may read,
+// loaded with one query per fact for the whole listing instead of one or
+// more queries per row. A nil batch (Show, claim, context) falls back to
+// the per-row queries with identical results.
+type viewBatch struct {
+	records  map[task.ID]sqlite.Record
+	requires map[task.ID][]task.ID
+	changes  map[task.ID][]task.CheckChange
+}
+
+// recordFor loads one neighbor record: the listing's batch when it holds
+// the id, the per-row query otherwise (same rows, same errors).
+func recordFor(tx *sqlite.Tx, b *viewBatch, id task.ID) (sqlite.Record, error) {
+	if b != nil {
+		if r, ok := b.records[id]; ok && r.Task.ID != "" {
+			return r, nil
+		}
+	}
+	return tx.GetRecord(id)
+}
+
+// requirementIDsOf lists the ids a task requires: from the batch when it
+// covers the task, per-row otherwise.
+func requirementIDsOf(tx *sqlite.Tx, b *viewBatch, id task.ID) ([]task.ID, error) {
+	if b != nil {
+		if ids, ok := b.requires[id]; ok {
+			return ids, nil
+		}
+	}
+	return tx.RequirementIDs(id)
+}
+
+// checkChangesOf lists a task's recorded check changes: from the batch
+// when it covers the task, per-row otherwise.
+func checkChangesOf(tx *sqlite.Tx, b *viewBatch, id task.ID) ([]task.CheckChange, error) {
+	if b != nil {
+		if changes, ok := b.changes[id]; ok {
+			return changes, nil
+		}
+	}
+	return tx.CheckChanges(id, time.Time{})
 }
 
 // relFor loads the light relation row for a neighbor.
-func relFor(tx *sqlite.Tx, id task.ID, p project.Project, now time.Time) (Rel, bool, error) {
-	n, err := tx.GetRecord(id)
+func relFor(tx *sqlite.Tx, b *viewBatch, id task.ID, p project.Project, now time.Time) (Rel, bool, error) {
+	n, err := recordFor(tx, b, id)
 	if err != nil {
 		return Rel{}, false, err
 	}
@@ -336,7 +382,7 @@ func relFor(tx *sqlite.Tx, id task.ID, p project.Project, now time.Time) (Rel, b
 	return rel(n, n.Status(now, p.MaxAttempts)), true, nil
 }
 
-func (e *Engine) buildViewDepth(tx *sqlite.Tx, r sqlite.Record, p project.Project, now time.Time, depth viewDepth, head targetHead) (TaskView, error) {
+func (e *Engine) buildViewDepth(tx *sqlite.Tx, r sqlite.Record, p project.Project, now time.Time, depth viewDepth, head targetHead, batch *viewBatch) (TaskView, error) {
 	st := r.Status(now, p.MaxAttempts)
 	t := r.Task
 	names, err := projectNames(tx, t, p)
@@ -364,13 +410,13 @@ func (e *Engine) buildViewDepth(tx *sqlite.Tx, r sqlite.Record, p project.Projec
 		v.NextEligibleAt = &ne
 	}
 	if t.ParentID != "" {
-		if g, err := tx.GetRecord(t.ParentID); err == nil {
+		if g, err := recordFor(tx, batch, t.ParentID); err == nil {
 			gr := rel(g, task.StatusGroup)
 			v.Group = &gr
 		}
 	}
 	if r.Attempt != nil {
-		changes, err := tx.CheckChanges(t.ID, time.Time{})
+		changes, err := checkChangesOf(tx, batch, t.ID)
 		if err != nil {
 			return v, err
 		}
@@ -380,12 +426,12 @@ func (e *Engine) buildViewDepth(tx *sqlite.Tx, r sqlite.Record, p project.Projec
 	}
 	if depth == viewList {
 		if t.Kind == task.KindTask && st == task.StatusBlocked {
-			ids, err := tx.RequirementIDs(t.ID)
+			ids, err := requirementIDsOf(tx, batch, t.ID)
 			if err != nil {
 				return v, err
 			}
 			for _, id := range ids {
-				rr, ok, err := relFor(tx, id, p, now)
+				rr, ok, err := relFor(tx, batch, id, p, now)
 				if err != nil {
 					return v, err
 				}

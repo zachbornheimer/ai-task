@@ -193,20 +193,20 @@ func canceled(cerr error) error {
 }
 
 // migrate applies pending migrations: the embedded SQLite files for a file
-// store, the final schema for a PostgreSQL store.
+// store, the final schema for a PostgreSQL store. A database whose ledger
+// already records exactly the embedded set (or, on PostgreSQL, the final
+// schema version) is verified with one read-only SELECT and nothing is
+// written: opening a current database must not cost a write transaction.
 func (s *Store) migrate(ctx context.Context) error {
 	if s.d.isPostgres() {
 		return s.migratePostgres(ctx)
 	}
-	entries, err := fs.ReadDir(migrationFS, "migrations")
-	if err != nil {
-		return fault.WrapInternal(err, "read migrations")
+	if s.ledgerCurrent(ctx) {
+		return nil
 	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".sql") {
-			names = append(names, e.Name())
-		}
+	names, err := embeddedMigrations()
+	if err != nil {
+		return err
 	}
 	sort.Strings(names)
 	// The migrations table itself is created idempotently outside the loop.
@@ -257,11 +257,72 @@ func (s *Store) migrate(ctx context.Context) error {
 	})
 }
 
+// embeddedMigrations lists the embedded migration file names (001_*.sql,
+// 002_*.sql, ...), the set a fully migrated SQLite ledger must record.
+func embeddedMigrations() ([]string, error) {
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		return nil, fault.WrapInternal(err, "read migrations")
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	return names, nil
+}
+
+// ledgerCurrent reports, with one read-only SELECT, whether the migration
+// ledger already records exactly the embedded set: same versions, same
+// names, same count. Anything else — a fresh database with no table, a
+// partial ledger, a name mismatch, any read error — reports false so the
+// migrate path runs unchanged and owns its own errors.
+func (s *Store) ledgerCurrent(ctx context.Context) bool {
+	const readLedger = `SELECT version, name FROM schema_migrations`
+	observe(readLedger)
+	rows, err := s.db.QueryContext(ctx, readLedger)
+	if err != nil {
+		return false
+	}
+	defer discard.CloseReadOnly(rows)
+	recorded := map[int64]string{}
+	for rows.Next() {
+		var v int64
+		var name string
+		if err := rows.Scan(&v, &name); err != nil {
+			return false
+		}
+		recorded[v] = name
+	}
+	if rows.Err() != nil {
+		return false
+	}
+	names, err := embeddedMigrations()
+	if err != nil || len(recorded) != len(names) {
+		return false
+	}
+	for _, name := range names {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil || recorded[version] != name {
+			return false
+		}
+	}
+	return true
+}
+
 // migratePostgres applies the final PostgreSQL schema once and records it
 // in schema_migrations. There are no incremental migrations to replay: the
 // schema is only ever created from scratch by sync or first use, so a
-// recorded version means it is current.
+// recorded version means it is current. A current schema is detected with
+// one read-only SELECT; nothing is written and nothing is transacted.
 func (s *Store) migratePostgres(ctx context.Context) error {
+	const countApplied = `SELECT count(*) FROM schema_migrations WHERE version = $1`
+	observe(countApplied)
+	var applied int
+	if err := s.db.QueryRowContext(ctx, countApplied, pgSchemaVersion).Scan(&applied); err == nil && applied > 0 {
+		return nil
+	}
 	const createLedger = `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)`
 	observe(createLedger)
 	if _, err := s.db.ExecContext(ctx, createLedger); err != nil {
@@ -278,8 +339,6 @@ func (s *Store) migratePostgres(ctx context.Context) error {
 		}
 	}()
 	var n int
-	const countApplied = `SELECT count(*) FROM schema_migrations WHERE version = $1`
-	observe(countApplied)
 	if err := tx.QueryRowContext(ctx, countApplied, pgSchemaVersion).Scan(&n); err != nil {
 		_ = tx.Rollback()
 		return fault.WrapInternal(err, "read schema_migrations")

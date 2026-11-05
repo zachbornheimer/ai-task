@@ -32,10 +32,32 @@ const (
 	FilterArchived Filter = "archived"
 )
 
-// ListQuery selects a project and a filter.
+// ListQuery selects a project, a filter, and how many rows to return.
 type ListQuery struct {
 	ProjectID project.ID
 	Filter    Filter
+	// Limit caps the returned rows: 0 means the engine default (a cap for
+	// the unbounded complete and archived filters, unlimited otherwise), a
+	// positive value caps the rows to that many, a negative value is
+	// unlimited. It never changes how the summary is computed.
+	Limit int
+}
+
+// defaultListCap bounds the complete and archived listings: the filters
+// that can otherwise return every row of a plan at once.
+const defaultListCap = 200
+
+// rowCap resolves Limit into the maximum number of rows (tasks plus
+// groups) one listing returns: 0 means unlimited.
+func (q ListQuery) rowCap() int {
+	switch {
+	case q.Limit > 0:
+		return q.Limit
+	case q.Limit == 0 && (q.Filter == FilterComplete || q.Filter == FilterArchived):
+		return defaultListCap
+	default:
+		return 0
+	}
 }
 
 // List returns a consistent snapshot of the plan.
@@ -43,7 +65,7 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 	if q.Filter == "" {
 		q.Filter = FilterOpen
 	}
-	if err := e.reconcile(ctx); err != nil {
+	if err := e.reconcileIfStale(ctx); err != nil {
 		return PlanSnapshot{}, err
 	}
 	now := e.now()
@@ -89,6 +111,11 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		batch, err := e.listViewBatch(tx, records)
+		if err != nil {
+			return err
+		}
+		maxRows := q.rowCap()
 		snap.Tasks, snap.Groups = []TaskView{}, []GroupView{}
 		for i := range records {
 			r := &records[i]
@@ -129,6 +156,10 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 				if q.Filter == FilterComplete && !g.Complete {
 					continue
 				}
+				if maxRows > 0 && len(snap.Tasks)+len(snap.Groups) >= maxRows {
+					snap.Truncated = true
+					continue
+				}
 				snap.Groups = append(snap.Groups, g)
 				continue
 			}
@@ -158,7 +189,11 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 					continue
 				}
 			}
-			v, err := e.buildViewDepth(tx, *r, rp, now, viewList, heads[rp.ID])
+			if maxRows > 0 && len(snap.Tasks)+len(snap.Groups) >= maxRows {
+				snap.Truncated = true
+				continue
+			}
+			v, err := e.buildViewDepth(tx, *r, rp, now, viewList, heads[rp.ID], batch)
 			if err != nil {
 				return err
 			}
@@ -173,9 +208,47 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 	return snap, err
 }
 
+// listViewBatch preloads, with one query per fact, every per-row read a
+// listing can reach: the requirement ids and check history of the listed
+// records and the records their parents and requirements name. One
+// listing pays a constant statement count whatever its size; nil would
+// make every row fall back to per-row queries.
+func (e *Engine) listViewBatch(tx *sqlite.Tx, records []sqlite.Record) (*viewBatch, error) {
+	ids := make([]task.ID, 0, len(records))
+	parents := make([]task.ID, 0, len(records))
+	attempted := make([]task.ID, 0, len(records))
+	for i := range records {
+		r := &records[i]
+		ids = append(ids, r.Task.ID)
+		if r.Task.ParentID != "" {
+			parents = append(parents, r.Task.ParentID)
+		}
+		if r.Attempt != nil {
+			attempted = append(attempted, r.Task.ID)
+		}
+	}
+	requires, err := tx.RequirementIDsFor(ids)
+	if err != nil {
+		return nil, err
+	}
+	neighbors := parents
+	for _, reqs := range requires {
+		neighbors = append(neighbors, reqs...)
+	}
+	neighborRecords, err := tx.RecordsByID(neighbors)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := tx.CheckChangesFor(attempted)
+	if err != nil {
+		return nil, err
+	}
+	return &viewBatch{records: neighborRecords, requires: requires, changes: changes}, nil
+}
+
 // Show returns the full read model for one task or group by ID or key.
 func (e *Engine) Show(ctx context.Context, pid project.ID, ref string, full bool) (TaskView, error) {
-	if err := e.reconcile(ctx); err != nil {
+	if err := e.reconcileIfStale(ctx); err != nil {
 		return TaskView{}, err
 	}
 	now := e.now()
@@ -224,7 +297,7 @@ func (e *Engine) lookup(tx *sqlite.Tx, pid project.ID, ref string) (sqlite.Recor
 
 // Summary computes status. An empty pid is the whole board.
 func (e *Engine) Summary(ctx context.Context, pid project.ID) (Summary, error) {
-	if err := e.reconcile(ctx); err != nil {
+	if err := e.reconcileIfStale(ctx); err != nil {
 		return Summary{}, err
 	}
 	heads := map[project.ID]targetHead{}
