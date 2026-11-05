@@ -11,6 +11,7 @@ atask context --hook [--changed]
 
 atask list [all|open|ready|blocked|draft|complete|archived]
 atask show [TASK_ID] [--full]
+atask run show RUN_ID
 atask status
 
 atask add "TITLE" [FLAGS]

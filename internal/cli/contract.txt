@@ -43,6 +43,11 @@ Every claimable task requires:
 
 Missing either check leaves the task in draft state and makes it unclaimable.
 
+The title names the work. --outcome TEXT is the long form of the task's
+specification: what "done" means beyond the title. --constraint and
+--accept carry the rest of it, and atask context ID prints them to the
+worker.
+
 Adding the same open title returns the existing task ID.
 Use atask update ID to change task fields.
 Use atask update ID --archive --reason "..." to remove it from active planning.

@@ -88,6 +88,10 @@ replay returns the committed result (even with a stale
   `show --json` carries `proof` and `regression` objects
   (`preset`, `subject`, `options`, `size`). `run: COMMAND` is the raw-command
   preset. A trivial command (`run: true`) is the planner's own risk.
+- `--outcome TEXT` is the long form of the task's specification: what
+  "done" means beyond the title. `--constraint` and `--accept` carry the
+  rest of it (constraints, acceptance criteria); `atask context ID` prints
+  the outcome (when it differs from the title) with them to the worker.
 - `--on-complete "PRESET: SUBJECT"` (waited on, 900 s budget) and
   `--on-complete-detach "PRESET: SUBJECT"` (spawned, not waited on) name
   actions that run after the task completes, in the order given, in the
