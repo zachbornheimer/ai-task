@@ -14,10 +14,13 @@ import (
 )
 
 // Home-relative locations a check may write: tool caches and the state of
-// the tools checks run.
+// the tools checks run. Cargo is listed by its build state rather than as
+// ~/.cargo, because credentials.toml (a registry token) lives in that
+// directory: a check may write the caches it downloads into, never the
+// credential beside them.
 var writableUnderHome = []string{
-	"Library/Caches", ".cache", ".npm", ".cargo", ".local/share/mise", ".local/state/mise",
-	"go/pkg/mod",
+	"Library/Caches", ".cache", ".npm", ".cargo/registry", ".cargo/git", ".cargo/.package-cache",
+	".local/share/mise", ".local/state/mise", "go/pkg/mod",
 }
 
 // Home-relative locations holding credentials: checks may not read them.

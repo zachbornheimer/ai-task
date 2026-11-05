@@ -65,6 +65,29 @@ func TestHeavyCheckWithoutSizeWarns(t *testing.T) {
 		t.Fatalf("warned about a narrow check: %q", msg)
 	}
 
+	// The heuristic is anchored at the command head and respects a test
+	// filter: a command that merely mentions a heavy tool, or a `go test`
+	// narrowed with -run, is not the whole suite.
+	res, err = f.e.Apply(f.ctx, plan.ChangeSet{ProjectID: f.proj.ID, Operations: []plan.Change{
+		plan.AddTask{Key: "mentions", Title: "mentions", Proof: runProof("go test ./pkg -run TestX", proof.SizeSmall), Regression: runProof("grep -rn pytest .", proof.SizeSmall)},
+	}})
+	if err != nil {
+		t.Fatalf("add mentions: %v", err)
+	}
+	if msg := heavyWarning(res.Warnings, "mentions"); msg != "" {
+		t.Fatalf("warned about a check that only mentions a heavy tool: %q", msg)
+	}
+
+	res, err = f.e.Apply(f.ctx, plan.ChangeSet{ProjectID: f.proj.ID, Operations: []plan.Change{
+		plan.AddTask{Key: "filtered", Title: "filtered", Proof: runProof("go test ./... -run TestX", proof.SizeSmall), Regression: runProof("go test ./pkg -count=1", proof.SizeSmall)},
+	}})
+	if err != nil {
+		t.Fatalf("add filtered: %v", err)
+	}
+	if msg := heavyWarning(res.Warnings, "filtered"); msg != "" {
+		t.Fatalf("warned about a filtered go test: %q", msg)
+	}
+
 	// The update path warns too: re-pointing a task's regression at a whole
 	// suite has the same budget problem.
 	res, err = f.e.Apply(f.ctx, plan.ChangeSet{ProjectID: f.proj.ID, Operations: []plan.Change{
