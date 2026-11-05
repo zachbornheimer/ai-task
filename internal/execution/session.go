@@ -85,6 +85,9 @@ const (
 	// and the task is immediately takeable again (or blocked, if a new
 	// prerequisite was added).
 	EndReleased EndReason = "released"
+	// EndExpired: the attempt's lease ran out and nothing took the task
+	// again; a reconcile closed it.
+	EndExpired EndReason = "expired"
 )
 
 // Attempt is one execution attempt of a task. Seq is the fencing generation:
