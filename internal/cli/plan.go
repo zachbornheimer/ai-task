@@ -23,7 +23,7 @@ func init() {
 	register("add", "plan a task or group: atask add \"title\" [--key K] [--group] [--parent REF] [--requires REF]* [--blocks REF]* --proof \"run: cmd\" --regression \"run: cmd\" | atask add -f plan.yaml|plan.json|-", runAdd)
 	register("update", "change a plan item: atask update REF [--requires REF]* [--remove-requires REF]* [--proof ..] [--regression ..] [--archive --reason ..] [--reset-attempts]", runUpdate)
 	register("show", "show a task or group: atask show [REF] [--full] (no REF: the current claim)", runShow)
-	register("list", "list non-archived tasks: atask [--project NAME] list [ready|blocked|complete|archived|open]; ◌ marks a draft, △ a task whose checks changed after it was first claimed", runList)
+	register("list", "list non-archived tasks: atask [--project NAME] list [ready|blocked|complete|archived|open] [--limit N]; ◌ marks a draft, △ a task whose checks changed after it was first claimed", runList)
 	register("status", "board-wide counts, or one project with --project", runStatus)
 	register("prune", "remove worktrees of complete/archived tasks and quarantined directories of idle tasks", runPrune)
 }
@@ -562,6 +562,7 @@ func listFilter(s string) (app.Filter, bool) {
 }
 
 func runList(ctx context.Context, c *ctxt, args []string) error {
+	limit := c.fs.Int("limit", 0, "cap the rows returned: 0 uses the default cap for the complete and archived filters (200) and no cap otherwise, a positive value caps them, and a negative value removes the cap")
 	if err := c.parse(args); err != nil {
 		return err
 	}
@@ -589,7 +590,7 @@ func runList(ctx context.Context, c *ctxt, args []string) error {
 		}
 		pid = p.ID
 	}
-	snap, err := e.List(ctx, app.ListQuery{ProjectID: pid, Filter: filter})
+	snap, err := e.List(ctx, app.ListQuery{ProjectID: pid, Filter: filter, Limit: *limit})
 	if err != nil {
 		return err
 	}
@@ -608,6 +609,9 @@ func runList(ctx context.Context, c *ctxt, args []string) error {
 			return
 		}
 		renderList(w, snap, filter, p)
+		if snap.Truncated {
+			say(w, "Truncated: showing the first %d rows; narrow the filter, or pass --limit N (--limit -1 for every row)\n", len(snap.Tasks)+len(snap.Groups))
+		}
 	})
 }
 
