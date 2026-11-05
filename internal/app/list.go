@@ -32,10 +32,32 @@ const (
 	FilterArchived Filter = "archived"
 )
 
-// ListQuery selects a project and a filter.
+// ListQuery selects a project, a filter, and how many rows to return.
 type ListQuery struct {
 	ProjectID project.ID
 	Filter    Filter
+	// Limit caps the returned rows: 0 means the engine default (a cap for
+	// the unbounded complete and archived filters, unlimited otherwise), a
+	// positive value caps the rows to that many, a negative value is
+	// unlimited. It never changes how the summary is computed.
+	Limit int
+}
+
+// defaultListCap bounds the complete and archived listings: the filters
+// that can otherwise return every row of a plan at once.
+const defaultListCap = 200
+
+// rowCap resolves Limit into the maximum number of rows (tasks plus
+// groups) one listing returns: 0 means unlimited.
+func (q ListQuery) rowCap() int {
+	switch {
+	case q.Limit > 0:
+		return q.Limit
+	case q.Limit == 0 && (q.Filter == FilterComplete || q.Filter == FilterArchived):
+		return defaultListCap
+	default:
+		return 0
+	}
 }
 
 // List returns a consistent snapshot of the plan.
@@ -93,6 +115,7 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		maxRows := q.rowCap()
 		snap.Tasks, snap.Groups = []TaskView{}, []GroupView{}
 		for i := range records {
 			r := &records[i]
@@ -133,6 +156,10 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 				if q.Filter == FilterComplete && !g.Complete {
 					continue
 				}
+				if maxRows > 0 && len(snap.Tasks)+len(snap.Groups) >= maxRows {
+					snap.Truncated = true
+					continue
+				}
 				snap.Groups = append(snap.Groups, g)
 				continue
 			}
@@ -161,6 +188,10 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 				if st != task.StatusArchived {
 					continue
 				}
+			}
+			if maxRows > 0 && len(snap.Tasks)+len(snap.Groups) >= maxRows {
+				snap.Truncated = true
+				continue
 			}
 			v, err := e.buildViewDepth(tx, *r, rp, now, viewList, heads[rp.ID], batch)
 			if err != nil {

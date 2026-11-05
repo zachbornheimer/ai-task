@@ -200,6 +200,8 @@ type PlanSnapshot struct {
 	Tasks    []TaskView  `json:"tasks"`
 	Groups   []GroupView `json:"groups"`
 	Summary  Summary     `json:"summary"`
+	// Truncated reports that a Limit dropped matching rows.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // Session is what Claim returns: the only place a token is ever emitted.
