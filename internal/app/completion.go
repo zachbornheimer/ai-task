@@ -1,9 +1,7 @@
 package app
 
 import (
-	"github.com/zachbornheimer/ai-task/internal/fault"
 	"github.com/zachbornheimer/ai-task/internal/project"
-	"github.com/zachbornheimer/ai-task/internal/sqlite"
 	"github.com/zachbornheimer/ai-task/internal/task"
 	"github.com/zachbornheimer/ai-task/internal/verification"
 )
@@ -30,40 +28,4 @@ type completionSpec struct {
 	regression  string // digest pinned at preparation
 	policy      verification.Policy
 	source      string // the task's submitted revision
-}
-
-// recheckForCompletion re-reads the task inside tx and refuses when
-// anything the completion depends on changed since preparation.
-func (e *Engine) recheckForCompletion(tx *sqlite.Tx, s completionSpec, final string) (sqlite.Record, error) {
-	r, err := tx.GetRecord(s.taskID)
-	if err != nil {
-		return r, err
-	}
-	switch {
-	case r.UnmetRequires > 0:
-		return r, fault.New(fault.CodeNotReady, "%s: a prerequisite became incomplete during verification", r.Task.ID)
-	case r.Task.ContractRev != s.contractRev:
-		return r, fault.New(fault.CodeConflict, "%s: the task contract changed during verification; verify again", r.Task.ID)
-	case (verification.Policy{Regression: r.Task.Verification.Regression}).Digest() != s.regression:
-		return r, fault.New(fault.CodeConflict, "%s: the task regression policy changed during verification; verify again", r.Task.ID)
-	case r.Task.Archived():
-		return r, fault.New(fault.CodeConflict, "%s was archived during verification", r.Task.ID)
-	case r.Submission == nil || r.Submission.ID != s.submission:
-		return r, fault.New(fault.CodeConflict, "%s was resubmitted during verification", r.Task.ID)
-	}
-	stored, err := tx.EvidenceForRun(s.runID)
-	if err != nil {
-		return r, err
-	}
-	var onFinal []verification.Evidence
-	for i := range stored {
-		ev := &stored[i]
-		if ev.Revision == final {
-			onFinal = append(onFinal, *ev)
-		}
-	}
-	if v := verification.Judge(s.policy, onFinal); !v.Passed {
-		return r, fault.New(fault.CodeCheckFailed, "stored evidence does not prove revision %s: %s", short(final), v.Summary)
-	}
-	return r, nil
 }
