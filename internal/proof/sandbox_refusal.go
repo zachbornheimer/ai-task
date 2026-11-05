@@ -11,7 +11,7 @@ import (
 // OPTokenEnv is the 1Password service-account token. It is the one way a
 // confined check can reach 1Password: the sandbox denies ~/.config/op and
 // the Keychain, so the desktop integration is out of reach.
-const OPTokenEnv = "OP_SERVICE_ACCOUNT_TOKEN"
+const OPTokenEnv = "OP_SERVICE_ACCOUNT_TOKEN" // #nosec G101 -- the value is the env var's name, not a secret
 
 // sshCommands read ~/.ssh (identity, known_hosts, config), which the check
 // sandbox denies by design and no [sandbox] setting re-allows.
