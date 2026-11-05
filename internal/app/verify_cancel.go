@@ -39,7 +39,7 @@ func (e *Engine) CancelVerify(ctx context.Context, token execution.Token) (Verif
 		if actor == "" {
 			actor = "the caller"
 		}
-		summary := fmt.Sprintf("canceled: %s canceled this run", actor)
+		summary := sqlite.CanceledPrefix + " " + actor + " canceled this run"
 		closed, err := tx.CloseRunIfRunning(runID, sqlite.RunError, summary, now)
 		if err != nil {
 			return err

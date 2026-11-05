@@ -54,9 +54,15 @@ type NewRun struct {
 // attempt reaper in ReconcileRuns matches them: an abandoned or
 // interrupted run never counts toward the attempt budget, and its
 // attempt may be reaped once its lease expires.
+//
+// CanceledPrefix is the third closer, a deliberate cancel: like the other
+// two its status and summary are final (nothing overwrites them), but it
+// hands the claim back to its worker instead of reaping the attempt, so it
+// is deliberately absent from the attempt reaper's match.
 const (
 	AbandonedPrefix   = "abandoned:"
 	InterruptedPrefix = "interrupted:"
+	CanceledPrefix    = "canceled:"
 )
 
 const (
@@ -142,16 +148,6 @@ func (t *Tx) GetRun(runID int64) (Run, error) {
 		return Run{}, fault.New(fault.CodeNotFound, "verification run %d not found", runID)
 	}
 	return r, wrapInternal(err, "get run")
-}
-
-// LatestRunID returns the newest run of a submission (0 if none).
-func (t *Tx) LatestRunID(submissionID int64) (int64, error) {
-	var id int64
-	err := t.tx.QueryRowContext(t.ctx, `SELECT id FROM verification_runs WHERE submission_id = ? ORDER BY id DESC LIMIT 1`, submissionID).Scan(&id)
-	if isNoRows(err) {
-		return 0, nil
-	}
-	return id, wrapInternal(err, "latest run")
 }
 
 // VerifyFence is the one guarded read of a final run: the token's

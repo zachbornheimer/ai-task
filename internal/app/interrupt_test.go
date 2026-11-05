@@ -106,6 +106,17 @@ func TestInterruptClosesLiveRunAsError(t *testing.T) {
 		t.Fatalf("verify error does not name the interrupt: %v", verifyErr)
 	}
 
+	// The close is final and guarded: a second sweep finds nothing to close
+	// (rather than rewriting the run it just closed), and the summary the
+	// first closer wrote survives.
+	again, err := e.InterruptLiveRuns(f.ctx, "interrupted: a second reason that must not stick")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != 0 {
+		t.Fatalf("a second sweep reported %d runs closed, want 0: a closed run is not re-closed", again)
+	}
+
 	var status, summary string
 	db, err := sql.Open("sqlite", f.path)
 	if err != nil {

@@ -131,11 +131,18 @@ func (e *Engine) heartbeatWithPulse(ctx context.Context, token execution.Token, 
 			case s := <-sig:
 				// Close the run before the checks die: even a hard exit
 				// leaves the row saying why, and the cause makes the
-				// run's own error path record the same reason.
+				// run's own error path record the same reason. The close is
+				// guarded so a run that already concluded (the finalization
+				// committing just before the signal) keeps its verdict.
 				handle.interrupt(runInterrupt{fmt.Sprintf("interrupted: the verifying process received %s", signalName(s))})
+				summary := handle.interrupted().Error()
 				_ = e.store.Write(context.Background(), func(tx *sqlite.Tx) error {
-					return tx.FinishRun(runID, sqlite.RunError, handle.interrupted().Error(), e.now())
+					_, err := tx.CloseRunIfRunning(runID, sqlite.RunError, summary, e.now())
+					return err
 				})
+				// This run is closed; the process's other live runs (a group
+				// run is not pulse-driven) must not be left `running` either.
+				_, _ = e.InterruptLiveRuns(context.Background(), summary)
 				return
 			case <-t.C:
 				// A failed stamp is retried on the next tick; a run

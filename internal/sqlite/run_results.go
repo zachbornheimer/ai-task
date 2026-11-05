@@ -135,21 +135,34 @@ func (t *Tx) FinishRunsOfOwner(pid int, host, summary string, now time.Time) ([]
 	if rows.Err() != nil {
 		return nil, wrapInternal(rows.Err(), "select runs of owner")
 	}
+	// Each close is guarded: a run that concluded between the select and
+	// here keeps its verdict, and only the runs this call closed are
+	// reported.
+	var ended []int64
 	for _, id := range ids {
-		if err := t.FinishRun(id, RunError, summary, now); err != nil {
+		closed, err := t.CloseRunIfRunning(id, RunError, summary, now)
+		if err != nil {
 			return nil, err
 		}
+		if closed {
+			ended = append(ended, id)
+		}
 	}
-	return ids, nil
+	return ended, nil
 }
 
 // ReassertInterruptedRun re-asserts the reason an interrupted run was
 // closed with, after the run's own error path has landed: a run stopped
 // mid-snapshot records a collateral context error instead of the
-// interruption. A run that concluded on its own (passed, failed, stale) is
-// left exactly as it concluded.
+// interruption. A run that concluded on its own (passed, failed) or that a
+// deliberate closer already closed (canceled, interrupted, abandoned) is
+// left exactly as it is: the closer's summary is final.
 func (t *Tx) ReassertInterruptedRun(runID int64, summary string, now time.Time) error {
-	if _, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', summary = ?, finished_at = ? WHERE id = ? AND (status = 'running' OR (status = 'error' AND summary <> ?))`, summary, ms(now), runID, summary); err != nil {
+	const reassert = `UPDATE verification_runs SET status = 'error', summary = ?, finished_at = ?
+		WHERE id = ? AND (status = 'running'
+		  OR (status = 'error' AND summary <> ? AND summary NOT LIKE ? AND summary NOT LIKE ? AND summary NOT LIKE ?))`
+	if _, err := t.tx.ExecContext(t.ctx, reassert, ms(now), ms(now), runID, summary,
+		CanceledPrefix+"%", InterruptedPrefix+"%", AbandonedPrefix+"%"); err != nil {
 		return wrapInternal(err, "reassert interrupted run")
 	}
 	return nil

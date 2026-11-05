@@ -520,9 +520,18 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 	failAs := func(class failureClass, status sqlite.RunStatus, code fault.Code, summary string, evidence []verification.Evidence) (VerifyResult, error) {
 		now := e.now()
 		stop := fr.timer.start("record")
+		// The closer's status and summary are final: a run already closed
+		// by its canceler or the reaper is not overwritten, and the
+		// aborted run is not charged against the attempt.
+		closed := true
 		_ = e.store.Write(ctx, func(tx *sqlite.Tx) error {
-			if err := tx.FinishRun(fr.runID, status, summary, now); err != nil {
+			var err error
+			closed, err = tx.CloseRunIfRunning(fr.runID, status, summary, now)
+			if err != nil {
 				return err
+			}
+			if !closed {
+				return nil
 			}
 			if class == classAttempt {
 				_, err := tx.RecordFailure(fr.rec.Task.ID, fr.attempt.ID, fr.proj.RetryCooldown, now)
@@ -534,6 +543,9 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 		res.Evidence, res.Summary = evidence, summary
 		res.Status = e.statusOf(ctx, fr.rec.Task.ID)
 		res.Phases = fr.timer.result()
+		if !closed {
+			return res, runClosed(fr.runID)
+		}
 		switch {
 		case code == fault.CodeCheckFailed && class != classAttempt:
 			// a check ran out of budget: message set by the caller
@@ -571,7 +583,10 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 		if !errors.Is(err, errRunClosed) {
 			// A run closed by its canceler or the reaper already carries its
 			// final status and summary; nothing overwrites them.
-			_ = e.store.Write(ctx, func(tx *sqlite.Tx) error { return tx.FinishRun(fr.runID, sqlite.RunError, err.Error(), e.now()) })
+			_ = e.store.Write(ctx, func(tx *sqlite.Tx) error {
+				_, err := tx.CloseRunIfRunning(fr.runID, sqlite.RunError, err.Error(), e.now())
+				return err
+			})
 		}
 		return res, err
 	}
@@ -627,8 +642,16 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 		if err := completionGuards(f, spec, fr.revision, evidence); err != nil {
 			return err
 		}
-		if err := tx.FinishRun(fr.runID, sqlite.RunPassed, verdict.Summary, now); err != nil {
+		// The record is a guarded close: a cancel or a reap that committed
+		// between the fence and here must win. FinishRun's predicate
+		// admits a row that is already 'error', which on PostgreSQL (READ
+		// COMMITTED, no row lock in the fence read) is exactly that race.
+		closed, err := tx.CloseRunIfRunning(fr.runID, sqlite.RunPassed, verdict.Summary, now)
+		if err != nil {
 			return err
+		}
+		if !closed {
+			return runClosed(fr.runID)
 		}
 		if err := tx.MarkComplete(fr.rec.Task.ID, fr.submission, now); err != nil {
 			return err
