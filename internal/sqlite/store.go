@@ -165,16 +165,35 @@ type Tx struct {
 // Read runs fn in a read-only (deferred) transaction so that a multi-query
 // read model is built from one consistent snapshot.
 func (s *Store) Read(ctx context.Context, fn func(*Tx) error) error {
-	return s.run(ctx, true, fn)
+	return s.run(ctx, true, nil, fn)
+}
+
+// ReadPrimary is Read against this store as the authority: an authoritative
+// read that must see the latest committed facts. On a single store it is
+// Read; a Replica overrides it to bypass its local copy.
+func (s *Store) ReadPrimary(ctx context.Context, fn func(*Tx) error) error {
+	return s.Read(ctx, fn)
 }
 
 // Write runs fn in an immediate transaction. The callback must be short and
 // must not run external processes; see docs/architecture.md.
 func (s *Store) Write(ctx context.Context, fn func(*Tx) error) error {
-	return s.run(ctx, false, fn)
+	return s.run(ctx, false, nil, fn)
 }
 
-func (s *Store) run(ctx context.Context, readOnly bool, fn func(*Tx) error) (err error) {
+// WriteTracking is Write, additionally reporting the business tables the
+// transaction wrote, in sync order, and whether it deleted any row. A read
+// replica uses the set to copy exactly what changed; a delete, which an
+// upsert cannot express, tells it to re-prime instead.
+func (s *Store) WriteTracking(ctx context.Context, fn func(*Tx) error) (tables []string, deleted bool, err error) {
+	rec := newTableRecorder()
+	if err := s.run(ctx, false, rec, fn); err != nil {
+		return nil, false, err
+	}
+	return rec.written(), rec.removed(), nil
+}
+
+func (s *Store) run(ctx context.Context, readOnly bool, rec *tableRecorder, fn func(*Tx) error) (err error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
 	if err != nil {
 		return fault.WrapInternal(err, "begin transaction")
@@ -195,7 +214,7 @@ func (s *Store) run(ctx context.Context, readOnly bool, fn func(*Tx) error) (err
 			return fault.WrapInternal(err, "arm transaction bounds")
 		}
 	}
-	if err := fn(&Tx{tx: rebindTx{tx: tx, d: s.d}, ctx: ctx, d: s.d}); err != nil {
+	if err := fn(&Tx{tx: rebindTx{tx: tx, d: s.d, rec: rec}, ctx: ctx, d: s.d}); err != nil {
 		_ = tx.Rollback()
 		if cerr := ctx.Err(); cerr != nil && fault.IsInternal(err) {
 			return canceled(cerr)

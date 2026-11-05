@@ -247,22 +247,29 @@ func openPostgres(path string) (*sql.DB, dialect, error) {
 type rebindTx struct {
 	tx *sql.Tx
 	d  dialect
+	// rec, when non-nil, collects the tables this transaction writes so a
+	// read replica knows what to copy. Read transactions leave it nil.
+	rec *tableRecorder
 }
 
 func (r rebindTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	r.rec.observe(q)
 	return r.tx.ExecContext(ctx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 
 func (r rebindTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	r.rec.observe(q)
 	return r.tx.QueryContext(ctx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 
 func (r rebindTx) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	r.rec.observe(q)
 	return r.tx.QueryRowContext(ctx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 
 // insertID runs an INSERT and reports the row id it allocated.
 func (r rebindTx) insertID(ctx context.Context, q string, args ...any) (int64, error) {
+	r.rec.observe(q)
 	return r.d.insertID(ctx, r.tx, r.d.rebound(q), r.adaptArgs(args)...)
 }
 

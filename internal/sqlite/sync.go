@@ -21,8 +21,30 @@ import (
 // final migration state this package owns, so the columns and their order
 // match by construction.
 func Sync(ctx context.Context, src, dst *Store, dryRun bool) ([]SyncCount, error) {
+	return syncTablesNamed(ctx, src, dst, nil, dryRun)
+}
+
+// SyncTables copies only the named business tables of src into dst,
+// upserting by primary key in foreign-key order. It is the write-through a
+// read replica runs after the primary committed a write: the touched
+// tables are refreshed, everything else is left as it was.
+func SyncTables(ctx context.Context, src, dst *Store, tables []string) error {
+	only := make(map[string]struct{}, len(tables))
+	for _, t := range tables {
+		only[t] = struct{}{}
+	}
+	_, err := syncTablesNamed(ctx, src, dst, only, false)
+	return err
+}
+
+func syncTablesNamed(ctx context.Context, src, dst *Store, only map[string]struct{}, dryRun bool) ([]SyncCount, error) {
 	counts := make([]SyncCount, 0, len(syncTables))
 	for _, t := range syncTables {
+		if only != nil {
+			if _, ok := only[t.name]; !ok {
+				continue
+			}
+		}
 		cols, rows, err := readTable(ctx, src, t.name)
 		if err != nil {
 			return counts, err
