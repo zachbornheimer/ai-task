@@ -325,6 +325,11 @@ func runVerify(ctx context.Context, c *ctxt, args []string) error {
 		}
 		return runVerifyCancel(ctx, c, c.args[1:])
 	}
+	if c.args[0] == string(verification.ModeComplete) && len(c.args) == 2 {
+		if handled, err := c.verifyGroup(ctx, c.args[1]); handled {
+			return err
+		}
+	}
 	mode, err := verification.ParseMode(c.args[0])
 	if err != nil {
 		return usage("%v", err)
