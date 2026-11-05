@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/zachbornheimer/ai-task/internal/fault"
 	"github.com/zachbornheimer/ai-task/internal/proof"
 	"github.com/zachbornheimer/ai-task/internal/sqlite"
+	"github.com/zachbornheimer/ai-task/internal/task"
 	"github.com/zachbornheimer/ai-task/internal/verification"
 )
 
@@ -225,4 +227,52 @@ func (e *Engine) execEvaluator(ctx context.Context, dir string, step verificatio
 		ev.Outcome, ev.Message = verification.OutcomeFailed, rr.Output
 	}
 	return ev
+}
+
+// RunLog is one verification run as `atask run show` reports it: identity
+// from the database, and the log directory the run wrote (result.json and
+// one log per executed check) resolved the way the run itself resolved it.
+type RunLog struct {
+	RunID   int64             `json:"run_id"`
+	TaskID  task.ID           `json:"task_id"`
+	Project string            `json:"project"`
+	Mode    verification.Mode `json:"mode"`
+	Status  sqlite.RunStatus  `json:"status"`
+	Summary string            `json:"summary,omitempty"`
+	LogDir  string            `json:"log_dir,omitempty"`
+	Files   []string          `json:"files,omitempty"`
+}
+
+// RunLog resolves one run's log directory from the database, never from a
+// guessed path: the run row names the task, the task names its home
+// project, and the project names the directory, so a run whose project no
+// longer exists is still found. Files lists the directory's entries when
+// it exists.
+func (e *Engine) RunLog(ctx context.Context, runID int64) (RunLog, error) {
+	var rl RunLog
+	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+		r, err := tx.GetRun(runID)
+		if err != nil {
+			return err
+		}
+		pid, _, _, err := tx.TaskProject(r.TaskID)
+		if err != nil {
+			return err
+		}
+		name := string(pid)
+		if p, err := tx.GetProject(pid); err == nil {
+			name = p.Name
+		}
+		rl = RunLog{RunID: r.ID, TaskID: r.TaskID, Project: name, Mode: r.Mode, Status: r.Status, Summary: r.Summary, LogDir: e.runLogDir(pid, runID)}
+		return nil
+	})
+	if err != nil {
+		return RunLog{}, err
+	}
+	if entries, err := os.ReadDir(rl.LogDir); err == nil {
+		for _, ent := range entries {
+			rl.Files = append(rl.Files, ent.Name())
+		}
+	}
+	return rl, nil
 }

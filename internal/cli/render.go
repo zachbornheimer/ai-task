@@ -708,3 +708,23 @@ func renderCheckHistory(w io.Writer, changes []task.CheckChange) {
 		say(w, "  %s %s by %s: %s → %s\n", c.ChangedAt.Format("2006-01-02 15:04"), c.Field, c.Actor, orDash(c.OldSpec), orDash(c.NewSpec))
 	}
 }
+
+// renderRunLog prints one verification run and its log directory: the
+// same "result.json and one log per check" pointer renderVerify gives.
+func renderRunLog(w io.Writer, rl app.RunLog) {
+	say(w, "Run:       %d %s %s\n", rl.RunID, rl.Mode, rl.Status)
+	say(w, "Task:      %s\n", rl.TaskID)
+	say(w, "Project:   %s\n", rl.Project)
+	if rl.Summary != "" {
+		say(w, "Summary:   %s\n", rl.Summary)
+	}
+	switch {
+	case rl.LogDir == "":
+		return
+	case len(rl.Files) == 0:
+		say(w, "Logs:      %s (no directory there: it was pruned, or the run wrote no logs)\n", rl.LogDir)
+	default:
+		say(w, "Logs:      %s (result.json and one log per check)\n", rl.LogDir)
+		say(w, "Files:     %s\n", strings.Join(rl.Files, ", "))
+	}
+}
