@@ -393,6 +393,92 @@ func (t *Tx) GetRecord(id task.ID) (Record, error) {
 	return r, wrapInternal(err, "get task")
 }
 
+// maxQueryIDs bounds how many ids one IN (...) list carries, staying under
+// SQLite's default 999 host-parameter limit with room to spare.
+const maxQueryIDs = 900
+
+// uniqueIDs returns ids without duplicates, order preserved.
+func uniqueIDs(ids []task.ID) []task.ID {
+	seen := make(map[task.ID]struct{}, len(ids))
+	out := make([]task.ID, 0, len(ids))
+	for _, id := range ids {
+		if _, done := seen[id]; done {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// chunkIDs splits ids into slices of at most maxQueryIDs, so a batched read
+// works for a listing of any size.
+func chunkIDs(ids []task.ID) [][]task.ID {
+	var chunks [][]task.ID
+	for len(ids) > maxQueryIDs {
+		chunks = append(chunks, ids[:maxQueryIDs])
+		ids = ids[maxQueryIDs:]
+	}
+	if len(ids) > 0 {
+		chunks = append(chunks, ids)
+	}
+	return chunks
+}
+
+// placeholders writes the n question marks of an IN (...) list.
+func placeholders(n int) string {
+	var b strings.Builder
+	for i := range n {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('?')
+	}
+	return b.String()
+}
+
+// idArgs turns ids into query arguments.
+func idArgs(ids []task.ID) []any {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return args
+}
+
+// RecordsByID loads the records of many tasks in one query per chunk: the
+// same record GetRecord(id) returns for every id that has a row. The
+// result has an entry for every id asked for; an id with no row maps to
+// the zero Record, whose ID is empty.
+func (t *Tx) RecordsByID(ids []task.ID) (map[task.ID]Record, error) {
+	out := make(map[task.ID]Record, len(ids))
+	for _, chunk := range chunkIDs(uniqueIDs(ids)) {
+		rows, err := t.tx.QueryContext(t.ctx, t.recordSelect()+` WHERE t.id IN (`+placeholders(len(chunk))+`) ORDER BY t.id`, idArgs(chunk)...)
+		if err != nil {
+			return nil, wrapInternal(err, "get tasks by id")
+		}
+		for rows.Next() {
+			r, err := scanRecord(rows)
+			if err != nil {
+				discard.CloseReadOnly(rows)
+				return nil, err
+			}
+			out[r.Task.ID] = r
+		}
+		if err := rows.Err(); err != nil {
+			discard.CloseReadOnly(rows)
+			return nil, wrapInternal(err, "get tasks by id")
+		}
+		discard.CloseReadOnly(rows)
+	}
+	for _, id := range ids {
+		if _, ok := out[id]; !ok {
+			out[id] = Record{}
+		}
+	}
+	return out, nil
+}
+
 // GetByKey loads a task by its stable key within a project.
 func (t *Tx) GetByKey(pid project.ID, key string) (Record, bool, error) {
 	row := t.tx.QueryRowContext(t.ctx, t.recordSelect()+` WHERE t.project_id = ? AND t.key = ?`, pid, key)

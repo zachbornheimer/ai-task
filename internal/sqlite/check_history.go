@@ -34,3 +34,38 @@ func (t *Tx) CheckChanges(id task.ID, since time.Time) ([]task.CheckChange, erro
 	}
 	return out, wrapInternal(rows.Err(), "read check changes")
 }
+
+// CheckChangesFor lists the recorded check changes of many tasks in one
+// query per chunk: for every id, the same rows CheckChanges(id,
+// time.Time{}) returns, oldest first. The result has an entry for every id
+// asked for.
+func (t *Tx) CheckChangesFor(ids []task.ID) (map[task.ID][]task.CheckChange, error) {
+	out := make(map[task.ID][]task.CheckChange, len(ids))
+	for _, id := range ids {
+		out[id] = []task.CheckChange{}
+	}
+	for _, chunk := range chunkIDs(uniqueIDs(ids)) {
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT task_id, changed_at, field, old_spec, new_spec, actor, cwd FROM check_history
+			WHERE task_id IN (`+placeholders(len(chunk))+`) AND changed_at >= ? ORDER BY task_id, id`, append(idArgs(chunk), ms(time.Time{}))...)
+		if err != nil {
+			return nil, wrapInternal(err, "list check changes")
+		}
+		for rows.Next() {
+			var id task.ID
+			var c task.CheckChange
+			var at int64
+			if err := rows.Scan(&id, &at, &c.Field, &c.OldSpec, &c.NewSpec, &c.Actor, &c.Cwd); err != nil {
+				discard.CloseReadOnly(rows)
+				return nil, wrapInternal(err, "scan check change")
+			}
+			c.ChangedAt = fromMS(at)
+			out[id] = append(out[id], c)
+		}
+		if err := rows.Err(); err != nil {
+			discard.CloseReadOnly(rows)
+			return nil, wrapInternal(err, "read check changes")
+		}
+		discard.CloseReadOnly(rows)
+	}
+	return out, nil
+}

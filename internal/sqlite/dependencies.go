@@ -80,6 +80,38 @@ func (t *Tx) RequirementIDs(id task.ID) ([]task.ID, error) {
 	return out, rows.Err()
 }
 
+// RequirementIDsFor returns the ids of the tasks each of ids requires in
+// one query per chunk: for every id, the same list RequirementIDs(id)
+// returns, in the same order. The result has an entry for every id asked
+// for.
+func (t *Tx) RequirementIDsFor(ids []task.ID) (map[task.ID][]task.ID, error) {
+	out := make(map[task.ID][]task.ID, len(ids))
+	for _, id := range ids {
+		out[id] = nil
+	}
+	for _, chunk := range chunkIDs(uniqueIDs(ids)) {
+		rows, err := t.tx.QueryContext(t.ctx, `SELECT task_id, requires_id FROM task_dependencies
+			WHERE task_id IN (`+placeholders(len(chunk))+`) ORDER BY task_id, created_at, requires_id`, idArgs(chunk)...)
+		if err != nil {
+			return nil, wrapInternal(err, "list requirements")
+		}
+		for rows.Next() {
+			var id, requires task.ID
+			if err := rows.Scan(&id, &requires); err != nil {
+				discard.CloseReadOnly(rows)
+				return nil, wrapInternal(err, "scan requirement")
+			}
+			out[id] = append(out[id], requires)
+		}
+		if err := rows.Err(); err != nil {
+			discard.CloseReadOnly(rows)
+			return nil, wrapInternal(err, "list requirements")
+		}
+		discard.CloseReadOnly(rows)
+	}
+	return out, nil
+}
+
 // Requirements returns the tasks `id` requires, with their status facts.
 func (t *Tx) Requirements(id task.ID) ([]Record, error) {
 	return t.neighbors(`SELECT requires_id FROM task_dependencies WHERE task_id = ? ORDER BY created_at, requires_id`, id)
