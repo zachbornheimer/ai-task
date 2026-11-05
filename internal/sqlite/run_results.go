@@ -3,6 +3,7 @@ package sqlite
 import (
 	"database/sql"
 	"encoding/json"
+	"time"
 
 	"github.com/zachbornheimer/ai-task/internal/discard"
 	"github.com/zachbornheimer/ai-task/internal/proof"
@@ -110,3 +111,46 @@ type prefixed struct {
 }
 
 func (p prefixed) Scan(dest ...any) error { return p.rows.Scan(append([]any{p.head}, dest...)...) }
+
+// FinishRunsOfOwner closes as errors, with the given summary, every running
+// run the named process owns (owner_pid = pid, owner_host = host), and
+// returns their ids, oldest first. It is the store half of a SIGTERM/SIGHUP
+// trap: the verifying process closes its own runs before it dies, so no
+// run is left `running` until a later command reaps it.
+func (t *Tx) FinishRunsOfOwner(pid int, host, summary string, now time.Time) ([]int64, error) {
+	rows, err := t.tx.QueryContext(t.ctx, `SELECT id FROM verification_runs WHERE status = 'running' AND owner_pid = ? AND owner_host = ? ORDER BY id`, pid, host)
+	if err != nil {
+		return nil, wrapInternal(err, "select runs of owner")
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			discard.CloseReadOnly(rows)
+			return nil, wrapInternal(err, "scan run of owner")
+		}
+		ids = append(ids, id)
+	}
+	discard.CloseReadOnly(rows)
+	if rows.Err() != nil {
+		return nil, wrapInternal(rows.Err(), "select runs of owner")
+	}
+	for _, id := range ids {
+		if err := t.FinishRun(id, RunError, summary, now); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+// ReassertInterruptedRun re-asserts the reason an interrupted run was
+// closed with, after the run's own error path has landed: a run stopped
+// mid-snapshot records a collateral context error instead of the
+// interruption. A run that concluded on its own (passed, failed, stale) is
+// left exactly as it concluded.
+func (t *Tx) ReassertInterruptedRun(runID int64, summary string, now time.Time) error {
+	if _, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = 'error', summary = ?, finished_at = ? WHERE id = ? AND (status = 'running' OR (status = 'error' AND summary <> ?))`, summary, ms(now), runID, summary); err != nil {
+		return wrapInternal(err, "reassert interrupted run")
+	}
+	return nil
+}

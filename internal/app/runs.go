@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/zachbornheimer/ai-task/internal/discard"
 	"github.com/zachbornheimer/ai-task/internal/fault"
+	"github.com/zachbornheimer/ai-task/internal/process"
 	"github.com/zachbornheimer/ai-task/internal/proof"
 	"github.com/zachbornheimer/ai-task/internal/sqlite"
 	"github.com/zachbornheimer/ai-task/internal/task"
@@ -75,6 +77,9 @@ func (e *Engine) runChecks(ctx context.Context, dir string, policy verification.
 	extra := changedFilesEnv(dir, opts)
 	runner := e.runner(opts.unrestricted)
 	for _, step := range verification.Plan(policy) {
+		if stopped := runStoppedBy(ctx); stopped != nil {
+			return out, stopped
+		}
 		if err := ctx.Err(); err != nil {
 			return out, fault.WrapInternal(err, "verification interrupted")
 		}
@@ -101,6 +106,9 @@ func (e *Engine) runChecks(ctx context.Context, dir string, policy verification.
 			ev.ID = id
 			return err
 		}); err != nil {
+			if stopped := runStoppedBy(ctx); stopped != nil {
+				return out, stopped
+			}
 			return out, err
 		}
 		out = append(out, ev)
@@ -275,4 +283,49 @@ func (e *Engine) RunLog(ctx context.Context, runID int64) (RunLog, error) {
 		}
 	}
 	return rl, nil
+}
+
+// runInterrupt is why a live run was stopped from outside its own checks
+// (a signal trap, or InterruptLiveRuns). Its text is the run's summary and
+// the cause it leaves on the verifying context, so the closing write and
+// Verify's own error path record the same reason.
+type runInterrupt struct{ reason string }
+
+func (r runInterrupt) Error() string { return r.reason }
+
+// runStoppedBy reports why the verifying context was canceled by the
+// engine itself, if it was: a plain cancel or expiry (a caller's deadline)
+// is not an interruption the run's row should carry.
+func runStoppedBy(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if cause == nil || errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return nil
+	}
+	return cause
+}
+
+// InterruptLiveRuns closes every running verification run this process
+// owns (owner_pid = this pid, owner_host = this host) as an error carrying
+// the reason, then cancels each live run's verifying context with the same
+// reason, so its check processes die and the in-flight Verify reports the
+// interruption instead of completing. It reports how many runs it closed.
+// The SIGTERM/SIGHUP trap a live run installs closes its run the same way.
+func (e *Engine) InterruptLiveRuns(ctx context.Context, reason string) (int64, error) {
+	if reason == "" {
+		reason = "interrupted"
+	}
+	self := process.Self()
+	var closed []int64
+	if err := e.store.Write(ctx, func(tx *sqlite.Tx) error {
+		ids, err := tx.FinishRunsOfOwner(self.PID, self.Host, reason, e.now())
+		closed = ids
+		return err
+	}); err != nil {
+		return int64(len(closed)), err
+	}
+	cause := runInterrupt{reason}
+	for _, id := range closed {
+		cancelLiveRun(e, id, cause)
+	}
+	return int64(len(closed)), nil
 }
