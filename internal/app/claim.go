@@ -624,7 +624,7 @@ func (e *Engine) Log(ctx context.Context, token execution.Token, entry execution
 func (e *Engine) Whoami(ctx context.Context, token execution.Token) (TaskView, error) {
 	now := e.now()
 	var v TaskView
-	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	err := e.store.ReadPrimary(ctx, func(tx *sqlite.Tx) error {
 		auth, err := tx.AttemptByDigest(token.Digest())
 		if err != nil {
 			return err

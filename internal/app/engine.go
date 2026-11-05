@@ -68,12 +68,32 @@ type Config struct {
 	// empty means sqlite.DefaultDriver. Tests wrap the driver to count the
 	// statements a command issues.
 	StoreDriver string
+	// ReplicaPath is a local SQLite file that mirrors a remote primary
+	// (ATASK_DB_URL). Empty means no replica: reads and writes both use the
+	// primary. When empty and the path came from the default environment,
+	// ATASK_DB names the mirror.
+	ReplicaPath string
+}
+
+// store is the database surface the engine uses. Read is a hot path (list,
+// show, status boards) and may be served from a local read replica; Write
+// always reaches the authoritative database and writes through to the
+// replica; ReadPrimary is an authoritative read (a claim check, verify, or
+// the stop gate) that must bypass the replica. Both *sqlite.Store and
+// *sqlite.Replica satisfy it.
+type store interface {
+	Read(ctx context.Context, fn func(*sqlite.Tx) error) error
+	ReadPrimary(ctx context.Context, fn func(*sqlite.Tx) error) error
+	Write(ctx context.Context, fn func(*sqlite.Tx) error) error
+	Path() string
+	Close() error
+	IsPostgres() bool
 }
 
 // Engine is the single entry point for every use case. One Engine per
 // process is the norm; it is safe for concurrent use.
 type Engine struct {
-	store   *sqlite.Store
+	store   store
 	now     func() time.Time
 	newID   func() task.ID
 	wsRoot  string
@@ -116,6 +136,19 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	db := store(st)
+	replicaPath := cfg.ReplicaPath
+	if replicaPath == "" && cfg.Path == "" {
+		replicaPath = DefaultReplicaPath(path)
+	}
+	if replicaPath != "" && replicaPath != path {
+		local, err := sqlite.OpenWithDriver(ctx, replicaPath, driverName)
+		if err != nil {
+			_ = st.Close()
+			return nil, err
+		}
+		db = sqlite.NewReplica(st, local)
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -147,7 +180,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	// Storage keeps millisecond precision; truncating here keeps values the
 	// caller sees identical to what a later read returns.
 	return &Engine{
-		store: st, now: func() time.Time { return now().UTC().Truncate(time.Millisecond) },
+		store: db, now: func() time.Time { return now().UTC().Truncate(time.Millisecond) },
 		newID: newID, wsRoot: wsRoot, logRoot: logRoot, poll: poll, heartbeatEvery: hb, lease: lease, changed: make(chan struct{}),
 		swt: cfg.Switch, actor: cfg.Actor, cwd: cfg.Cwd, proofBudget: cfg.ProofBudget, sandbox: sandbox,
 	}, nil
@@ -182,6 +215,17 @@ func DefaultPath() (string, error) {
 		return p, nil
 	}
 	return DefaultLocalPath()
+}
+
+// DefaultReplicaPath names the local SQLite file that mirrors the remote
+// primary: ATASK_DB, when the primary came from ATASK_DB_URL. It is empty
+// when the primary is a local file (there is nothing to mirror) or no local
+// path is configured.
+func DefaultReplicaPath(primary string) string {
+	if !sqlite.IsPostgresURL(primary) {
+		return ""
+	}
+	return os.Getenv("ATASK_DB")
 }
 
 // DefaultLocalPath returns the local SQLite state path: ATASK_DB, else the

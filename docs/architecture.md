@@ -115,3 +115,12 @@ project. Network filesystems are unsupported.
 fragments) so the rest of the engine runs unchanged. Local SQLite files
 keep today's DSN pragmas exactly. `atask sync` copies the local state into
 the remote database; it is the only writer of the remote one.
+
+When `ATASK_DB_URL` and `ATASK_DB` are both set, the local file is a read
+replica (`sqlite.Replica`). Hot reads (`list`, `show`, status boards) use
+it; writes go to PostgreSQL and write the tables they touched through to it;
+authoritative reads (claim checks, `atask verify`, the stop gate) call
+`ReadPrimary` and bypass it. A readiness marker file beside the replica
+marks it servable; a missing marker makes a read prime it from the primary
+and fall back to the primary until that succeeds. A write that deletes rows,
+or a write-through that fails, removes the marker. See ADR 0021.

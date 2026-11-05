@@ -38,7 +38,10 @@ Set `ATASK_DB_URL` to a `postgres://` URL to keep state in PostgreSQL
 instead: every read and write uses it, and `atask sync [--from PATH]
 [--to URL] [--dry-run]` copies the local SQLite state into it (upserts by
 primary key, so a rerun writes nothing new). The local file stays the
-default.
+default. With `ATASK_DB_URL` set and `ATASK_DB` naming a local path, that
+path becomes a **read replica**: `list`, `show`, and the status boards read
+it, while writes go to PostgreSQL and write through to it; claim checks,
+`atask verify`, and the stop gate always read PostgreSQL. See ADR 0021.
 
 Every repository you use it in needs a Git identity (`git config
 user.name` / `user.email`): agents commit with it, and `atask` records the

@@ -65,7 +65,7 @@ func (e *Engine) Context(ctx context.Context, pid project.ID, ref string, token 
 		sibs       []Rel
 		regression []verification.CheckSpec
 	)
-	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	err := e.store.ReadPrimary(ctx, func(tx *sqlite.Tx) error {
 		var r sqlite.Record
 		var err error
 		if ref != "" {

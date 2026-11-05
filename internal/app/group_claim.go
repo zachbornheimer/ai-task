@@ -39,7 +39,7 @@ type GroupNotReady struct {
 // groupHome validates that id names a live group and returns its project.
 func (e *Engine) groupHome(ctx context.Context, id task.ID) (project.ID, error) {
 	var pid project.ID
-	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	err := e.store.ReadPrimary(ctx, func(tx *sqlite.Tx) error {
 		r, err := tx.GetRecord(id)
 		if err != nil {
 			return err

@@ -80,7 +80,7 @@ type prepared struct {
 func (e *Engine) prepare(ctx context.Context, token execution.Token) (prepared, error) {
 	now := e.now()
 	var p prepared
-	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	err := e.store.ReadPrimary(ctx, func(tx *sqlite.Tx) error {
 		a, err := e.authorize(tx, token, now)
 		if err != nil {
 			return err
@@ -640,7 +640,7 @@ func (e *Engine) executeFinal(ctx context.Context, fr finalRun) (VerifyResult, e
 func (e *Engine) replayCompletion(ctx context.Context, token execution.Token) (VerifyResult, bool, error) {
 	var res VerifyResult
 	ok := false
-	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	err := e.store.ReadPrimary(ctx, func(tx *sqlite.Tx) error {
 		auth, err := tx.AttemptByDigest(token.Digest())
 		if err != nil {
 			return err
@@ -684,7 +684,7 @@ func (e *Engine) replayCompletion(ctx context.Context, token execution.Token) (V
 
 func (e *Engine) statusOf(ctx context.Context, id task.ID) task.Status {
 	st := task.StatusReady
-	_ = e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	_ = e.store.ReadPrimary(ctx, func(tx *sqlite.Tx) error {
 		r, err := tx.GetRecord(id)
 		if err != nil {
 			return err
