@@ -1,6 +1,7 @@
 package proof
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -60,4 +61,26 @@ func isNoOp(subject string) bool {
 
 func unboundedGoTest(subject string) error {
 	return fault.New(fault.CodeInvalidInput, "unbounded go_test: %q has no name= (-run) filter; a small proof must finish within %s. Narrow it so it proves only this outcome, or set size=medium|large", subject, SizeSmall.Budget())
+}
+
+// heavyRun matches a run subject that executes a project's whole suite or
+// whole build. Those are the commands a cold snapshot turns into a cold full
+// build, so the small size leaves them far too little time.
+var heavyRun = regexp.MustCompile(`(^|\s)(go\s+(test|build|vet)\s+\./\.\.\.|cargo\s+(test|build|check)|make(\s|$)|(npm|yarn|pnpm)\s+(test|run\s+(test|build|ci)|build)|bundle\s+exec\s+rspec|rspec|pytest|mix\s+(test|compile)|sbt\s+test|gradle|\./gradlew|mvn|mvnw|dotnet\s+(test|build)|swift\s+(test|build)|xcodebuild|bazel\s+(test|build))`)
+
+// HeavyCheckWarning returns a non-blocking warning for a check that runs a
+// project's whole suite or build under the small size: the verifier builds it
+// cold in a disposable snapshot, so the small budget (its 30s, not a warm
+// machine's 55s) does not fit it and the run times out having paid for the
+// whole build. It returns "" for a narrow check and for one whose size
+// already says it is heavy. Vacuity owns what is refused; this only warns.
+func HeavyCheckWarning(spec ProofSpec) string {
+	if spec.Size != "" && spec.Size != SizeSmall {
+		return ""
+	}
+	subject := strings.TrimSpace(spec.Subject)
+	if subject == "" || !heavyRun.MatchString(subject) {
+		return ""
+	}
+	return fmt.Sprintf("heavy check: %.60q runs a whole suite or build with the default %s budget; the verifier builds it cold in a snapshot, so it will time out. Narrow it, or set size=medium|large on the proof or regression", subject, SizeSmall.Budget())
 }

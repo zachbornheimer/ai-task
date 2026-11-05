@@ -354,7 +354,43 @@ func (a *applier) addTask(ctx context.Context, i int, c plan.AddTask) error {
 		}
 		a.result.Warnings[a.createdName(i, c.Key)] = w
 	}
+	if w := heavyCheckWarnings(spec); len(w) > 0 {
+		if a.result.Warnings == nil {
+			a.result.Warnings = map[string][]string{}
+		}
+		name := a.createdName(i, c.Key)
+		a.result.Warnings[name] = append(a.result.Warnings[name], w...)
+	}
 	return nil
+}
+
+// heavyCheckWarnings names the checks of spec that run a whole suite or build
+// under the small size: they pass vacuity (a whole suite proves something)
+// but they cannot fit the small budget in the cold snapshot the verifier
+// builds, so they time out having paid for the whole build. Advisory only:
+// the plan still applies.
+func heavyCheckWarnings(spec task.Spec) []string {
+	if spec.Kind != task.KindTask {
+		return nil
+	}
+	var out []string
+	note := func(id string, c verification.CheckSpec, size proof.Size) {
+		if c.Eval != nil {
+			return
+		}
+		if w := proof.HeavyCheckWarning(proof.ProofSpec{Preset: "run", Subject: checkSubject(c.Command), Size: size}); w != "" {
+			out = append(out, fmt.Sprintf("check %q: %s", id, w))
+		}
+	}
+	taskSize := checkSize(spec.Verification.Proof)
+	for _, c := range spec.Verification.TaskChecks {
+		note(c.ID, c, taskSize)
+	}
+	regSize := checkSize(spec.Verification.RegressionProof)
+	for _, c := range spec.Verification.Regression {
+		note(c.ID, c, regSize)
+	}
+	return out
 }
 
 // sameDefinition reports whether an existing task matches a proposed
@@ -615,6 +651,18 @@ func (a *applier) updateTask(ctx context.Context, c plan.UpdateTask) error {
 		if t.Kind == task.KindTask && c.TaskChecks.Set {
 			if err := vacuityError(spec); err != nil {
 				return err
+			}
+		}
+		if t.Kind == task.KindTask && (c.TaskChecks.Set || c.Proof != nil || c.Regression != nil) {
+			if w := heavyCheckWarnings(spec); len(w) > 0 {
+				if a.result.Warnings == nil {
+					a.result.Warnings = map[string][]string{}
+				}
+				name := t.Key
+				if name == "" {
+					name = string(t.ID)
+				}
+				a.result.Warnings[name] = append(a.result.Warnings[name], w...)
 			}
 		}
 		t.Description, t.Outcome, t.Constraints, t.Acceptance = spec.Description, spec.Outcome, spec.Constraints, spec.Acceptance
