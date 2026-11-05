@@ -43,7 +43,7 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 	if q.Filter == "" {
 		q.Filter = FilterOpen
 	}
-	if err := e.reconcile(ctx); err != nil {
+	if err := e.reconcileIfStale(ctx); err != nil {
 		return PlanSnapshot{}, err
 	}
 	now := e.now()
@@ -175,7 +175,7 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 
 // Show returns the full read model for one task or group by ID or key.
 func (e *Engine) Show(ctx context.Context, pid project.ID, ref string, full bool) (TaskView, error) {
-	if err := e.reconcile(ctx); err != nil {
+	if err := e.reconcileIfStale(ctx); err != nil {
 		return TaskView{}, err
 	}
 	now := e.now()
@@ -224,7 +224,7 @@ func (e *Engine) lookup(tx *sqlite.Tx, pid project.ID, ref string) (sqlite.Recor
 
 // Summary computes status. An empty pid is the whole board.
 func (e *Engine) Summary(ctx context.Context, pid project.ID) (Summary, error) {
-	if err := e.reconcile(ctx); err != nil {
+	if err := e.reconcileIfStale(ctx); err != nil {
 		return Summary{}, err
 	}
 	heads := map[project.ID]targetHead{}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/zachbornheimer/ai-task/internal/execution"
 	"github.com/zachbornheimer/ai-task/internal/fault"
+	"github.com/zachbornheimer/ai-task/internal/process"
 	"github.com/zachbornheimer/ai-task/internal/project"
 	"github.com/zachbornheimer/ai-task/internal/sqlite"
 	"github.com/zachbornheimer/ai-task/internal/task"
@@ -524,6 +525,42 @@ func (e *Engine) reconcile(ctx context.Context) error {
 		e.notify()
 	}
 	return err
+}
+
+// reconcileIfStale runs the reconcile write path only when a read-only
+// pass says it would change something: Tx.AnyStaleRun decides the rules
+// SQL can answer, and the recorded owners of running runs — which only a
+// process probe can prove dead — are probed read-only the same way the
+// write path probes them. Read-only use cases (list, show, summary) call
+// this so a read pays no write transaction while nothing is stale; the
+// mutation paths keep calling reconcile unconditionally.
+func (e *Engine) reconcileIfStale(ctx context.Context) error {
+	now := e.now()
+	var stale bool
+	var owners []process.Owner
+	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+		var err error
+		if stale, err = tx.AnyStaleRun(now); err != nil || stale {
+			return err
+		}
+		owners, err = tx.RunningRunOwners()
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if !stale {
+		for _, o := range owners {
+			if o.Gone() {
+				stale = true
+				break
+			}
+		}
+	}
+	if !stale {
+		return nil
+	}
+	return e.reconcile(ctx)
 }
 
 // effectivePolicy merges a task's checks with the project regression
