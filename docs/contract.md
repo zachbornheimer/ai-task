@@ -9,7 +9,7 @@ atask version
 atask context [TASK_ID]
 atask context --hook [--changed]
 
-atask list [all|open|ready|blocked|draft|complete|archived]
+atask list [all|open|ready|blocked|draft|complete|archived] [--limit N]
 atask show [TASK_ID] [--full]
 atask run show RUN_ID
 atask status
@@ -28,6 +28,7 @@ atask log [--done TEXT] [--next TEXT] [--learned TEXT] [--note TEXT]
 atask verify proof
 atask verify regression
 atask verify complete [TASK_ID] [--reverify]
+atask verify cancel [TOKEN|-]
 
 atask init [--name NAME] [--path PATH]
 atask project add NAME
@@ -145,9 +146,11 @@ never passes a `*_test` preset.
 
 Size belongs to the check alone: a task or group has no size of its own, `show` and `list` print none, a group's budget is its proof's `size=`, and a plan file's `size` key is `INVALID_INPUT` ("size belongs on the check: add size=... to the proof or regression").
 
+A check that runs a whole suite or build is not rejected, but the plan says so: adding or updating a `run:` check that executes a whole suite or build (cargo/go/make/npm/pytest/... `test` or `build`) with the default small size reports `check "regression": heavy check: ... will time out. Narrow it, or set size=medium|large on the proof or regression`, because the verifier builds it cold in a snapshot.
+
 ### Run result
 
-Every proof, regression, and action run must finish inside its budget. Checks and actions inherit only PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*, TERM, TMPDIR, GO*, GIT_*, MISE_*, NODE_*, NPM_CONFIG_*, PLAYWRIGHT_*, UV_*, CI and ATASK_* from the parent (never a session token); `[sandbox] extra_env = ["NAME", ...]` in `config.toml` adds names. A run
+Every proof, regression, and action run must finish inside its budget. A complete run that wedges is closed by `atask verify cancel` (the caller's live run, as an error); SIGTERM or SIGHUP during a run closes it the same way and cancels it. Checks and actions inherit only PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*, TERM, TMPDIR, GO*, CARGO_*, GIT_*, MISE_*, NODE_*, NPM_CONFIG_*, PLAYWRIGHT_*, UV_*, CI and ATASK_* from the parent (never a session token); `[sandbox] extra_env = ["NAME", ...]` in `config.toml` adds names. A run
 that exceeds it is killed and fails. Each run records one shape, shown by
 `atask show --full` and returned by `verify`:
 
