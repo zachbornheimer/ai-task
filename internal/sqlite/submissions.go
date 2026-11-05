@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -151,6 +152,88 @@ func (t *Tx) LatestRunID(submissionID int64) (int64, error) {
 		return 0, nil
 	}
 	return id, wrapInternal(err, "latest run")
+}
+
+// VerifyFence is the one guarded read of a final run: the token's
+// attempt with its task's current generation (authority), the task's
+// completion facts (contract revision, policy, archive state, unmet
+// prerequisites, newest submission), and the submission's newest run
+// with its status. The per-check fence and the finalization transaction
+// both read it, so no completion path pays a round trip for a fact it
+// already holds.
+type VerifyFence struct {
+	Attempt            execution.Attempt
+	CurrentSeq         int
+	ContractRev        int
+	ArchivedAt         *time.Time
+	Policy             verification.Policy
+	LatestSubmissionID int64
+	UnmetRequires      int
+	LatestRunID        int64
+	LatestRunStatus    RunStatus
+}
+
+// VerifyFence resolves the digest's attempt and its task's completion
+// facts in one statement. An unknown digest is reported exactly as
+// AttemptByDigest reports it.
+func (t *Tx) VerifyFence(digest string, submissionID int64) (VerifyFence, error) {
+	var f VerifyFence
+	var started, expires, leaseMS int64
+	var ended, archived, runID nullInt
+	var policy string
+	var reason, runStatus sql.NullString
+	err := t.tx.QueryRowContext(t.ctx, `SELECT a.id, a.task_id, a.seq, a.started_at, a.lease_expires_at, a.ended_at, a.end_reason, a.workspace_path, a.workspace_branch, a.lease_ms, tk.current_attempt_seq,
+		tk.contract_rev, tk.archived_at, tk.policy_json, tk.latest_submission_id,
+		(SELECT count(*) FROM task_dependencies d JOIN tasks r ON r.id = d.requires_id WHERE d.task_id = tk.id AND r.completed_at IS NULL),
+		vr.id, vr.status
+		FROM execution_attempts a
+		JOIN tasks tk ON tk.id = a.task_id
+		LEFT JOIN verification_runs vr ON vr.id = (SELECT id FROM verification_runs WHERE submission_id = ? ORDER BY id DESC LIMIT 1)
+		WHERE a.token_digest = ?`, submissionID, digest).
+		Scan(&f.Attempt.ID, &f.Attempt.TaskID, &f.Attempt.Seq, &started, &expires, &ended, &reason, &f.Attempt.WorkspacePath, &f.Attempt.WorkspaceBranch, &leaseMS, &f.CurrentSeq,
+			&f.ContractRev, &archived, &policy, &f.LatestSubmissionID, &f.UnmetRequires,
+			&runID, &runStatus)
+	if isNoRows(err) {
+		return f, fault.New(fault.CodeInvalidSession, "unknown session token")
+	}
+	if err != nil {
+		return f, wrapInternal(err, "verify fence")
+	}
+	f.Attempt.StartedAt = fromMS(started)
+	f.Attempt.LeaseExpiresAt = fromMS(expires)
+	f.Attempt.Lease = time.Duration(leaseMS) * time.Millisecond
+	f.Attempt.EndedAt = nullMS(ended)
+	f.Attempt.EndReason = execution.EndReason(reason.String)
+	f.ArchivedAt = nullMS(archived)
+	f.LatestRunID = runID.Int64
+	f.LatestRunStatus = RunStatus(runStatus.String)
+	if f.Policy, err = verification.Parse([]byte(policy)); err != nil {
+		return f, wrapInternal(err, "decode task policy")
+	}
+	return f, nil
+}
+
+// RunningCompleteRun returns the attempt's newest `complete` run that is
+// still running (0 when none is).
+func (t *Tx) RunningCompleteRun(attemptID int64) (int64, error) {
+	var id int64
+	err := t.tx.QueryRowContext(t.ctx, `SELECT id FROM verification_runs WHERE attempt_id = ? AND mode = 'complete' AND status = 'running' ORDER BY id DESC LIMIT 1`, attemptID).Scan(&id)
+	if isNoRows(err) {
+		return 0, nil
+	}
+	return id, wrapInternal(err, "running complete run")
+}
+
+// CloseRunIfRunning closes a run that is still running, leaving a run that
+// already finished untouched. It reports whether this call closed the run;
+// the closer's status and summary are final.
+func (t *Tx) CloseRunIfRunning(runID int64, status RunStatus, summary string, now time.Time) (bool, error) {
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE verification_runs SET status = ?, summary = ?, finished_at = ? WHERE id = ? AND status = 'running'`, status, summary, ms(now), runID)
+	if err != nil {
+		return false, wrapInternal(err, "close verification run")
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // Submissions lists every submission of a task, oldest first, each with its
