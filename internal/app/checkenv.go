@@ -10,7 +10,7 @@ var checkEnvNames = []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG",
 
 // checkEnvPrefixes admit every variable that starts with one of them.
 var checkEnvPrefixes = []string{
-	"LC_", "GO", "GIT_", "MISE_", "NODE_", "NPM_CONFIG_", "PLAYWRIGHT_", "UV_", "ATASK_",
+	"LC_", "GO", "CARGO_", "GIT_", "MISE_", "NODE_", "NPM_CONFIG_", "PLAYWRIGHT_", "UV_", "ATASK_",
 }
 
 // sessionEnvPrefixes name the session tokens, which no check ever receives.

@@ -16,7 +16,7 @@ import (
 // Home-relative locations a check may write: tool caches and the state of
 // the tools checks run.
 var writableUnderHome = []string{
-	"Library/Caches", ".cache", ".npm", ".local/share/mise", ".local/state/mise",
+	"Library/Caches", ".cache", ".npm", ".cargo", ".local/share/mise", ".local/state/mise",
 	"go/pkg/mod",
 }
 
@@ -57,7 +57,7 @@ func sandboxPolicy(cfg proof.SandboxConfig) proof.SandboxPolicy {
 		writable = append(writable, underHome(home, writableUnderHome)...)
 		writable = append(writable, goCaches()...)
 		writable = append(writable, dir, tmp, gitCommonDir(dir))
-		writable = append(writable, envValues(env, "TMPDIR", "ATASK_CHECK_DIR")...)
+		writable = append(writable, envValues(env, "TMPDIR", "ATASK_CHECK_DIR", "CARGO_TARGET_DIR")...)
 		for _, extra := range cfg.ExtraWrite {
 			writable = append(writable, expandHome(home, extra))
 		}
