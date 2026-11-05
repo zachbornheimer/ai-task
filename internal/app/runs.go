@@ -309,7 +309,9 @@ func runStoppedBy(ctx context.Context) error {
 // the reason, then cancels each live run's verifying context with the same
 // reason, so its check processes die and the in-flight Verify reports the
 // interruption instead of completing. It reports how many runs it closed.
-// The SIGTERM/SIGHUP trap a live run installs closes its run the same way.
+// The SIGTERM/SIGHUP trap a live run installs closes its own run with the
+// signal's reason and then calls this, so no run this process owns is left
+// `running`.
 func (e *Engine) InterruptLiveRuns(ctx context.Context, reason string) (int64, error) {
 	if reason == "" {
 		reason = "interrupted"

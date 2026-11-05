@@ -45,14 +45,6 @@ func (p *phaseTimer) start(name string) func() {
 	return func() { p.took[name] += time.Since(begin) }
 }
 
-// add records a stage that was timed elsewhere.
-func (p *phaseTimer) add(name string, took time.Duration) {
-	if p == nil {
-		return
-	}
-	p.took[name] += took
-}
-
 // result lists every phase in run order, zero when it did not run.
 func (p *phaseTimer) result() []PhaseTiming {
 	if p == nil {
