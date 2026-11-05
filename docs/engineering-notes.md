@@ -129,8 +129,11 @@ refused.
 
 **Snapshot checks see the build cache.** The check environment admits
 `CARGO_*` (as it already admitted `GO*`), the sandbox treats
-`CARGO_TARGET_DIR` as writable, and `~/.cargo` joins the writable home paths,
-so a Rust check does not rebuild the world inside every snapshot.
+`CARGO_TARGET_DIR` as writable, and cargo's own build state
+(`~/.cargo/registry`, `~/.cargo/git`, `~/.cargo/.package-cache`) joins the
+writable home paths — but not `~/.cargo` itself, so a check cannot write the
+registry token that lives beside those caches. A Rust check therefore does
+not rebuild the world inside every snapshot.
 
 ### Decisions worth keeping
 
@@ -142,6 +145,20 @@ so a Rust check does not rebuild the world inside every snapshot.
 - **Status is a signal, not garbage.** Automatically ending every expired
   unended attempt would erase `interrupted` and hide workers that died. The
   reap is scoped to attempts reconciliation has already concluded dead.
+- **A closer's status and summary are final.** `FinishRun`'s predicate
+  admits a row that is not running, so any later writer can overwrite a
+  closer's verdict; every closer therefore goes through
+  `CloseRunIfRunning` (the cancel, the reaper's per-owner sweep, the signal
+  trap) and a completion whose record finds the run already closed refuses
+  instead of recording. On SQLite the single writer hides this; on
+  PostgreSQL, where the fence read takes no row lock, a cancel committing
+  between the fence and the record is a real interleaving.
+- **The read probe and the write path are one rule set.** Every effect
+  `Tx.ReconcileRuns` can decide in SQL must appear in `Tx.AnyStaleRun`, or a
+  read path skips the write it should have made and the same database
+  reports different state depending on which command ran last. That is why
+  the probe carries the attempt-reap predicate too, and why the two are
+  tested together.
 - **Budgets are per check, sizes own them.** A size belongs on the check
   (`size=medium|large`); the warning tells a planner when a check's shape and
   its size disagree, rather than silently raising every default.
@@ -156,12 +173,25 @@ so a Rust check does not rebuild the world inside every snapshot.
 ### Not fixed here
 
 - **PostgreSQL paths were not run.** The production database is never touched
-  by the suite, so the Postgres ledger check and `AnyStaleRun` are portable
-  by construction (the dialect rewrites placeholders; `SELECT 1 WHERE
-  EXISTS …` is valid on both engines) but were only exercised on SQLite.
+  by the suite, so the Postgres ledger check, `AnyStaleRun`, and the
+  guarded-close interleavings are portable by construction (the dialect
+  rewrites placeholders; `SELECT 1 WHERE EXISTS …` is valid on both engines;
+  the guards are single-statement predicates) but were only exercised on
+  SQLite. The fence-versus-cancel and select-versus-close windows are
+  reasoned from transaction semantics, not reproduced.
+- **`Engine.Close` joins the prunes handed off before it began.** A prune
+  handed off while a close is already in flight runs on its caller's
+  goroutine, so it is not covered by that wait; it touches only the
+  workspace manager, never the store. Only an embedded caller closing an
+  engine concurrently with a verifier can observe this.
+- **A deliberate cancel hands the claim back.** A canceled run's summary is
+  not matched by the attempt reaper (by design: the worker keeps its claim),
+  so a worker that cancels and then dies leaves an attempt in the same
+  claimable `interrupted` state as a worker that died before verifying.
 - Postgres pool and statement-timeout settings are unchanged.
 - Group and cohort runs are not driven by `heartbeatWithPulse`; a signal
-  closes their run rows through `InterruptLiveRuns` but does not cancel an
-  in-flight group verification context (not proven either way).
+  closes their run rows through the trap's `InterruptLiveRuns` sweep, but
+  their in-flight verification context is not canceled by it (only a run
+  registered live in this process is). Not proven either way.
 - Which specific 15-minute wedge an operator saw was never identified; the
   database showed run 2806 as a clean 307 s timeout.
