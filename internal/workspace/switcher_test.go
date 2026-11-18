@@ -7,6 +7,29 @@ import (
 	"testing"
 )
 
+func TestParseSwitchPathMixedOutput(t *testing.T) {
+	for _, out := range []string{
+		`progress {not json} result: {"path":"/tmp/ws"} finished`,
+		`progress {"path":""} result: {"path":"/tmp/ws"} finished`,
+	} {
+		path, err := parseSwitchPath([]byte(out))
+		if err != nil || path != "/tmp/ws" {
+			t.Fatalf("output %q: %q %v", out, path, err)
+		}
+	}
+	for _, out := range []string{`{"path":""}`, `{"path":"  "}`} {
+		if _, err := parseSwitchPath([]byte(out)); err == nil || !strings.Contains(err.Error(), "wt switch --format json did not include path") {
+			t.Fatalf("output %q: %v", out, err)
+		}
+	}
+}
+func TestParseSwitchPathReadsMultiLineJSON(t *testing.T) {
+	out := []byte("Updating files: 50%\rUpdating files: 100%\n✓ Created branch atask/at-x\n{\n  \"action\": \"created\",\n  \"branch\": \"atask/at-x\",\n  \"path\": \"/abs/path\",\n  \"created_branch\": true,\n  \"base_branch\": \"abc123\"\n}\n○ Switched\n")
+	path, err := parseSwitchPath(out)
+	if err != nil || path != "/abs/path" {
+		t.Fatalf("%q %v", path, err)
+	}
+}
 func TestParseSwitchPathJSONLine(t *testing.T) {
 	out := []byte("{\"action\":\"created\",\"branch\":\"atask/x\",\"path\":\"/tmp/ws\"}\n○ Switched\n")
 	path, err := parseSwitchPath(out)
