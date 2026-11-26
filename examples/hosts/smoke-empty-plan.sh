@@ -9,7 +9,7 @@ cleanup() { rm -rf "$d"; }
 trap cleanup EXIT
 git -C "$d" init -q
 ATASK_DB="$d/db" atask init --path "$d" --name empty-host --db "$d/db" >/dev/null
-git -C "$d" add -A && git -C "$d" -c user.name=atask -c user.email=atask@localhost commit -qm init
+git -C "$d" add -A && git -C "$d" -c user.name=atask -c user.email=atask@localhost commit -qm "chore: seed throwaway repo for the empty-plan smoke test"
 ATASK_DB="$d/db" atask project --db "$d/db" --project empty-host >/dev/null
 unset ATASK_SESSION
 export ATASK_DB="$d/db" ATASK_PROJECT=empty-host
