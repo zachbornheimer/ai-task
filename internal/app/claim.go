@@ -21,6 +21,13 @@ var (
 	ErrStalled = fault.New(fault.CodeStalled, "open tasks remain but nothing can proceed without intervention")
 )
 
+// ClaimBuildLimit bounds one claim's worktree build: a full checkout plus the
+// source checkout's ignored dependencies. The claim heartbeats its lease while
+// it builds, so without a bound a build that hangs would hold the task for as
+// long as the process lives; this stops it short of the lease, giving the task
+// back with the reason instead.
+const ClaimBuildLimit = 20 * time.Minute
+
 // ClaimRequest selects work. TaskID picks a specific task (eligibility is
 // still enforced); nil lets the engine choose the oldest claimable task.
 // GroupID restricts that choice to the executable tasks beneath a group, at
@@ -277,20 +284,38 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 	// When the previous attempt did not end cleanly its worktree is
 	// quarantined first, so a stale process keeps only its own expired
 	// token and can never reach this attempt's files or branch.
+	//
+	// Building that worktree is a full checkout plus the source checkout's
+	// ignored dependencies: minutes of work on a large repository, and longer
+	// than the claim window when the machine is loaded. The attempt is alive
+	// the whole time, so prove it, exactly as verification does, or the claim
+	// window lapses under a build still running and the next command's
+	// reconcile ends the attempt for good — the claim then has no attempt to
+	// store its worktree on, and every retry quarantines the built worktree
+	// and starts the same build again. The build is bounded on its own so a
+	// stuck one still gives the task back before its lease would.
+	buildCtx, stopBuild := e.heartbeat(ctx, token, execution.ClaimWindow)
+	buildCtx, abandonBuild := context.WithTimeout(buildCtx, ClaimBuildLimit)
 	mgr := e.manager(proj)
 	base, werr := proj.TargetBranch, error(nil)
 	var baseNotes []string
-	if !mgr.BranchExists(ctx, workspace.TaskBranch(string(sess.Task.ID))) {
+	if !mgr.BranchExists(buildCtx, workspace.TaskBranch(string(sess.Task.ID))) {
 		var resolved workspace.BaseResult
-		resolved, werr = mgr.ResolveBase(ctx, proj.TargetBranch, required)
+		resolved, werr = mgr.ResolveBase(buildCtx, proj.TargetBranch, required)
 		base, baseNotes = resolved.Revision, resolved.Explain()
 	}
 	var info workspace.Info
 	if werr == nil {
-		info, werr = mgr.EnsureTask(ctx, string(sess.Task.ID), base, quarantineSeq)
+		info, werr = mgr.EnsureTask(buildCtx, string(sess.Task.ID), base, quarantineSeq)
 	}
 	if werr == nil {
-		werr = workspace.StoreToken(ctx, info.Path, string(token))
+		werr = workspace.StoreToken(buildCtx, info.Path, string(token))
+	}
+	abandonBuild()
+	// A build for an attempt that lost its authority stores nothing: report
+	// that, not the checkout error the cancelled build may have produced.
+	if lost := stopBuild(); lost != nil {
+		return Session{}, lost
 	}
 	if werr != nil {
 		// The task, not the queue, is blocked: record the reason so

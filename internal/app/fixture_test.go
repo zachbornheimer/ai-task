@@ -22,6 +22,7 @@ import (
 	"github.com/zachbornheimer/ai-task/internal/task"
 	"github.com/zachbornheimer/ai-task/internal/testgit"
 	"github.com/zachbornheimer/ai-task/internal/verification"
+	"github.com/zachbornheimer/ai-task/internal/workspace"
 )
 
 // clock is a settable clock shared by every engine in a test.
@@ -56,6 +57,10 @@ type fixture struct {
 	// regression is stamped onto every task's own policy: a project holds
 	// no checks, so a test that wants a regression gate gives it to tasks.
 	regression []verification.CheckSpec
+	// sw replaces the fixture's worktree creator when a test drives a build.
+	sw workspace.Switcher
+	// heartbeat shortens the lease renewal interval of long operations.
+	heartbeat time.Duration
 }
 
 // newFixture is newGitFixture: every project is a Git project.
@@ -70,10 +75,21 @@ func okChecks() []verification.CheckSpec {
 // commit on main and a passing regression check.
 func newGitFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newGitFixtureTweaked(t, nil)
+}
+
+// newGitFixtureTweaked is newGitFixture that hands the fixture to tweak before
+// its first engine opens, so a test can install a wrapped worktree creator or a
+// shorter heartbeat interval.
+func newGitFixtureTweaked(t *testing.T, tweak func(*fixture)) *fixture {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
 	f := &fixture{t: t, ctx: context.Background(), c: newClock(), path: filepath.Join(t.TempDir(), "at.db"), repo: filepath.Join(t.TempDir(), "repo")}
+	if tweak != nil {
+		tweak(f)
+	}
 	f.e = f.open()
 	must.OK(t, os.MkdirAll(f.repo, 0o750))
 	f.git(f.repo, "init", "-q", "-b", "main")
@@ -89,10 +105,19 @@ func newGitFixture(t *testing.T) *fixture {
 	return f
 }
 
+// switcher is the worktree creator every engine in the fixture uses: the
+// fixture's own stand-in, or a test's wrapper around it.
+func (f *fixture) switcher() workspace.Switcher {
+	if f.sw != nil {
+		return f.sw
+	}
+	return addSwitcher{t: f.t, repo: f.repo, root: filepath.Join(filepath.Dir(f.repo), "ws")}
+}
+
 // open opens another engine on the same database, simulating a separate
 // process (separate connection pool, same file).
 func (f *fixture) open() *app.Engine {
-	e, err := app.Open(f.ctx, app.Config{Path: f.path, Now: f.c.Now, PollInterval: 50 * time.Millisecond, ProofBudget: f.proofBudget, Switch: addSwitcher{t: f.t, repo: f.repo, root: filepath.Join(filepath.Dir(f.repo), "ws")}})
+	e, err := app.Open(f.ctx, app.Config{Path: f.path, Now: f.c.Now, PollInterval: 50 * time.Millisecond, ProofBudget: f.proofBudget, Switch: f.switcher(), HeartbeatInterval: f.heartbeat})
 	if err != nil {
 		f.t.Fatal(err)
 	}
