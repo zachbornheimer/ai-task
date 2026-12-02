@@ -8,6 +8,7 @@ import (
 
 	"github.com/zachbornheimer/ai-task/internal/fault"
 	"github.com/zachbornheimer/ai-task/internal/must"
+	"github.com/zachbornheimer/ai-task/internal/project"
 )
 
 // TestBlankProjectBecomesGeneral: the pre-0018 default project (id ”) is
@@ -110,5 +111,59 @@ func TestTaskProjectsMigrationKeepsHome(t *testing.T) {
 	var pos int
 	if err := s.db.QueryRowContext(ctx, `SELECT project_id, position FROM task_projects WHERE task_id = 't1'`).Scan(&pid, &pos); err != nil || pid != "p1" || pos != 0 {
 		t.Fatalf("want (p1, 0), got (%q, %d) %v", pid, pos, err)
+	}
+}
+
+// TestRootlessNameKeyMigrationCoversOnlyKeyedRows: migration 0026 adds
+// the stored name key and the unique rootless-name index, and a board
+// that already carries duplicate rootless names still opens — their
+// empty keys leave them outside the index until `project dedupe`
+// repairs them, so migration never bricks a duplicated board.
+func TestRootlessNameKeyMigrationCoversOnlyKeyedRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "at.db")
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	// The pre-migration state: two rootless projects sharing a name,
+	// written before any name key existed.
+	exec(`INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p1', 'omp-native-x', 1, 1)`)
+	exec(`INSERT INTO projects (id, name, created_at, updated_at) VALUES ('p2', 'omp-native-x', 2, 2)`)
+	exec(`DROP INDEX projects_rootless_name_key`)
+	exec(`ALTER TABLE projects DROP COLUMN name_key`)
+	exec(`DELETE FROM schema_migrations WHERE version = 26`)
+	must.OK(t, s.Close())
+
+	s, err = Open(ctx, path)
+	if err != nil {
+		t.Fatalf("a board with duplicate rootless names must still open: %v", err)
+	}
+	defer func() { must.OK(t, s.Close()) }()
+	var key string
+	if err := s.db.QueryRowContext(ctx, `SELECT name_key FROM projects WHERE id = 'p1'`).Scan(&key); err != nil || key != "" {
+		t.Fatalf("pre-migration rows keep an empty key: %q %v", key, err)
+	}
+	// The index is in place and enforces the next write: two fresh
+	// rootless projects whose names share a key cannot both be stored
+	// ("One Two" and "one-two" fold to the same key), while the legacy
+	// duplicates stay outside its coverage (empty key) until dedupe
+	// repairs them.
+	insert := func(id, name string) error {
+		return s.Write(ctx, func(tx *Tx) error {
+			return tx.InsertProject(project.Project{ID: project.ID(id), Name: name})
+		})
+	}
+	if err := insert("proj-0000000000000aa1", "One Two"); err != nil {
+		t.Fatalf("first keyed insert: %v", err)
+	}
+	if err := insert("proj-0000000000000aa2", "one-two"); !IsUniqueViolation(err) {
+		t.Fatalf("a colliding name key must be refused: %v", err)
 	}
 }

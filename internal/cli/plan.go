@@ -19,7 +19,7 @@ import (
 func init() {
 	register("init", "adopt a directory as a Git project (git init if needed) and install the agent instructions: AGENTS.md block + CLAUDE.md import; re-run to refresh. For a project with no repository use `atask project add NAME`", runInit)
 	register("projects", "list registered projects", runProjects)
-	register("project", "show or configure the current project (trusted): --target-branch, --attempts; `project add NAME` creates a project with no repository, whose checks run in the directory the task was claimed from", runProject)
+	register("project", "show or configure the current project (trusted): --target-branch, --attempts; `project add NAME` creates a project with no repository, whose checks run in the directory the task was claimed from; `project dedupe` merges rootless projects sharing a name so the name resolves again", runProject)
 	register("add", "plan a task or group: atask add \"title\" [--key K] [--group] [--parent REF] [--requires REF]* [--blocks REF]* --proof \"run: cmd\" --regression \"run: cmd\" | atask add -f plan.yaml|plan.json|-", runAdd)
 	register("update", "change a plan item: atask update REF [--requires REF]* [--remove-requires REF]* [--proof ..] [--regression ..] [--archive --reason ..] [--reset-attempts]", runUpdate)
 	register("show", "show a task or group: atask show [REF] [--full] (no REF: the current claim)", runShow)
@@ -136,6 +136,7 @@ type ProjectView struct {
 func runProject(ctx context.Context, c *ctxt, args []string) error {
 	target := c.fs.String("target-branch", "", "branch verified work is promoted to")
 	attempts := c.fs.Int("attempts", -1, "failed attempts before a task needs attention (0 = unlimited)")
+	dedupeDryRun := c.fs.Bool("dry-run", false, "dedupe only: print the merges without applying them")
 	if err := c.parse(args); err != nil {
 		return err
 	}
@@ -144,6 +145,9 @@ func runProject(ctx context.Context, c *ctxt, args []string) error {
 		return err
 	}
 	if len(c.args) > 0 {
+		if c.args[0] == "dedupe" {
+			return runProjectDedupe(ctx, c, e, *dedupeDryRun)
+		}
 		return runProjectAdd(ctx, c, e)
 	}
 	pid, err := c.resolveProject(ctx)
@@ -188,6 +192,48 @@ func runProjectAdd(ctx context.Context, c *ctxt, e *app.Engine) error {
 	return c.emit(p, func(w io.Writer) {
 		say(w, "✓ Project %s · %s (no repository; checks run in the directory a task is claimed from)\n", p.ID, p.Name)
 	})
+}
+
+// runProjectDedupe handles `atask project dedupe [--dry-run]`: merges
+// rootless projects that share a name key into one row each, so a name
+// resolves again.
+func runProjectDedupe(ctx context.Context, c *ctxt, e *app.Engine, dryRun bool) error {
+	if len(c.args) != 1 {
+		return usage("usage: atask project dedupe [--dry-run]")
+	}
+	report, err := e.DedupeProjects(ctx, dryRun)
+	if err != nil {
+		return err
+	}
+	return c.emit(report, func(w io.Writer) { renderProjectDedupe(w, report) })
+}
+
+// renderProjectDedupe prints one line per merged name key: what was
+// absorbed into which keeper, and what moved.
+func renderProjectDedupe(w io.Writer, r app.ProjectDedupe) {
+	if len(r.Merged) == 0 {
+		say(w, "✓ No duplicate rootless project names\n")
+		return
+	}
+	for _, g := range r.Merged {
+		for _, a := range g.Absorbed {
+			say(w, "%s %s: %s absorbs %s — moved: tasks=%d memberships=%d plan_changes=%d verification_jobs=%d integration_records=%d integration_intents=%d\n",
+				verb(r.DryRun), g.NameKey, g.Kept, a.ID,
+				a.Tasks, a.Memberships, a.PlanChanges, a.VerificationJobs, a.IntegrationRecords, a.IntegrationIntents)
+			if a.DroppedMemberships > 0 {
+				say(w, "  dropped %d membership(s) the keeper already had\n", a.DroppedMemberships)
+			}
+		}
+	}
+	say(w, "%s %d project(s); backfilled %d stored name key(s)\n", verb(r.DryRun), len(r.Merged), r.BackfilledNameKeys)
+}
+
+// verb names what a dedupe line did (or would do, on a dry run).
+func verb(dryRun bool) string {
+	if dryRun {
+		return "DRY RUN —"
+	}
+	return "✓ Merged —"
 }
 
 func refs(raw stringList) []plan.Ref {

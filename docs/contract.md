@@ -32,6 +32,7 @@ atask run show RUN_ID
 
 atask init [--name NAME] [--path PATH]
 atask project add NAME
+atask project dedupe [--dry-run]
 atask projects
 atask project [FLAGS]
 atask doctor
@@ -65,6 +66,7 @@ atask sync [--from PATH] [--to URL] [--dry-run]
 ```text
 --target-branch NAME
 --attempts N
+--dry-run               dedupe only: print the merges without applying them
 ```
 
 ### Global flags
@@ -433,8 +435,15 @@ const (
   `project add NAME` creates a project with no repository, stored like
   `general` (no root, no target branch, so `project --target-branch` on it is
   `INVALID_INPUT`); adding a name that matches an existing project (same
-  letters and digits, ignoring case and punctuation) returns it. A name
-  lookup that matches more than one project is `INVALID_INPUT`; use the id.
+  letters and digits, ignoring case and punctuation) returns it, and two
+  creators racing on one name converge on the same project (the storage
+  layer keeps a rootless name unique). A name
+  lookup that matches more than one project is `INVALID_INPUT`; use the id
+  (repository projects may share a name: their root path distinguishes
+  them). `project dedupe` merges rootless projects sharing a name into one
+  row — the keeper holds the most tasks, ties keep the earliest created —
+  re-pointing every task, membership, plan change, cohort job, and
+  integration record to it; `--dry-run` prints the plan without writing.
   Its tasks have no
   worktree, and their checks run in the directory the task was claimed from.
 - Agent execution, worker pools, planning loops, and model calls stay outside

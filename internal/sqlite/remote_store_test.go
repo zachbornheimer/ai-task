@@ -116,3 +116,72 @@ func TestRemoteStalledClientLosesItsTransaction(t *testing.T) {
 		t.Fatalf("the failure does not name the idle-in-transaction timeout: %v", err)
 	}
 }
+
+// TestRemotePendingMigrationUpgradesAnOldBoard proves the incremental
+// postgres migrations reach a board whose base schema predates them: a
+// database recorded as migrated but missing the new column and index (the
+// live board's state after a schema change) is upgraded on the next open,
+// idempotently. It only runs on an empty board: the setup drops schema
+// objects, which no board holding projects must experience.
+func TestRemotePendingMigrationUpgradesAnOldBoard(t *testing.T) {
+	ctx := context.Background()
+	raw := remoteURL(t)
+	s := openRemoteStore(t, raw) // applies the current schema and migrations
+	var projects int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM projects`).Scan(&projects); err != nil {
+		t.Fatal(err)
+	}
+	if projects > 0 {
+		t.Skipf("the remote board holds %d projects; the old-board upgrade test needs an empty scratch database", projects)
+	}
+	// Wind the board back to its pre-migration state: no name_key column,
+	// no rootless-name index, and a ledger that records only the base
+	// schema — exactly what a board migrated before the change looks like.
+	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS projects_rootless_name_key`,
+		`ALTER TABLE projects DROP COLUMN IF EXISTS name_key`,
+		`DELETE FROM schema_migrations WHERE version > $1`,
+	} {
+		var args []any
+		if strings.Contains(stmt, "$1") {
+			args = append(args, pgSchemaVersion)
+		}
+		if _, err := s.db.ExecContext(ctx, stmt, args...); err != nil {
+			t.Fatalf("wind back %q: %v", stmt, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The next open applies the pending migration.
+	s = openRemoteStore(t, raw)
+	var columns int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_name = 'projects' AND column_name = 'name_key'`).Scan(&columns); err != nil {
+		t.Fatal(err)
+	}
+	if columns != 1 {
+		t.Fatalf("the pending migration must add the name_key column")
+	}
+	var indexes int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE indexname = 'projects_rootless_name_key'`).Scan(&indexes); err != nil {
+		t.Fatal(err)
+	}
+	if indexes != 1 {
+		t.Fatalf("the pending migration must create the rootless-name unique index")
+	}
+	var recorded int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version > $1`, pgSchemaVersion).Scan(&recorded); err != nil {
+		t.Fatal(err)
+	}
+	if recorded == 0 {
+		t.Fatalf("the applied migration must be recorded in the ledger")
+	}
+
+	// A second open is one read and no error: the ledger is current.
+	s2, err := Open(ctx, raw)
+	if err != nil {
+		t.Fatalf("reopen a fully migrated board: %v", err)
+	}
+	must.OK(t, s2.Close())
+}

@@ -39,6 +39,13 @@ var migrationFS embed.FS
 //go:embed postgres_schema.sql
 var postgresSchema string
 
+// pgMigrationFS holds the incremental PostgreSQL migrations, applied after
+// the base schema to databases whose ledger predates a schema change.
+// Version numbers continue where pgSchemaVersion leaves off.
+//
+//go:embed postgres_migrations/*.sql
+var pgMigrationFS embed.FS
+
 // pgSchemaVersion records the applied state of postgres_schema.sql in
 // schema_migrations. SQLite migration files number from 1; this is far past
 // them so the two ledgers never collide.
@@ -319,21 +326,115 @@ func (s *Store) ledgerRecords(ctx context.Context, names []string) bool {
 	return true
 }
 
-// migratePostgres applies the final PostgreSQL schema once and records it
-// in schema_migrations. There are no incremental migrations to replay: the
-// schema is only ever created from scratch by sync or first use, so a
-// recorded version means it is current.
+// migratePostgres applies the base schema once (created from scratch by
+// sync or first use), then the incremental postgres_migrations the ledger
+// does not record yet. A database whose ledger is current costs one read.
 func (s *Store) migratePostgres(ctx context.Context) error {
-	var recorded int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version = $1`, pgSchemaVersion).Scan(&recorded); err == nil && recorded > 0 {
+	if done, err := s.pgMigrationsRecorded(ctx); err == nil && done {
 		return nil // current: one read, no write
 	}
-	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)`); err != nil {
-		return fault.WrapInternal(err, "create schema_migrations")
+	var recorded int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version = $1`, pgSchemaVersion).Scan(&recorded); err != nil {
+		recorded = 0 // no ledger yet: fall through to creating it
+	}
+	if recorded == 0 {
+		if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)`); err != nil {
+			return fault.WrapInternal(err, "create schema_migrations")
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fault.WrapInternal(err, "begin schema transaction")
+		}
+		defer func() {
+			if p := recover(); p != nil {
+				_ = tx.Rollback()
+				panic(p)
+			}
+		}()
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version = $1`, pgSchemaVersion).Scan(&n); err != nil {
+			_ = tx.Rollback()
+			return fault.WrapInternal(err, "read schema_migrations")
+		}
+		if n == 0 {
+			if _, err := tx.ExecContext(ctx, postgresSchema); err != nil {
+				_ = tx.Rollback()
+				return fault.WrapInternal(err, "apply postgres schema")
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)`, pgSchemaVersion, "postgres_schema.sql", time.Now().UnixMilli()); err != nil {
+				_ = tx.Rollback()
+				return fault.WrapInternal(err, "record postgres schema")
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fault.WrapInternal(err, "commit schema transaction")
+		}
+	}
+	return s.migratePostgresPending(ctx)
+}
+
+// pgMigrationsRecorded reports with one read whether the ledger already
+// records every embedded postgres migration. A missing table answers
+// false, so the full path creates it.
+func (s *Store) pgMigrationsRecorded(ctx context.Context) (bool, error) {
+	names, err := pgMigrationNames()
+	if err != nil {
+		return false, err
+	}
+	if len(names) == 0 {
+		return true, nil
+	}
+	applied := map[int64]bool{}
+	rows, err := s.db.QueryContext(ctx, `SELECT version FROM schema_migrations WHERE version > $1`, pgSchemaVersion)
+	if err != nil {
+		return false, nil // no ledger yet: the full path creates it
+	}
+	defer discard.CloseReadOnly(rows)
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			return false, err
+		}
+		applied[v] = true
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
+			return false, fmt.Errorf("postgres migration %q: bad version prefix", name)
+		}
+		if !applied[version] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// pgMigrationLockKey identifies the postgres migration lock in the
+// server's advisory lock space: a fixed constant, not derived from
+// anything a caller controls.
+const pgMigrationLockKey int64 = 0x617461736b // "atask"
+
+// migratePostgresPending applies every embedded postgres migration the
+// ledger does not record yet, in version order. An advisory lock
+// serializes concurrent appliers (several CLI processes can open the same
+// board at once); a late arrival re-reads the ledger inside the lock and
+// skips what the first applied. Every migration statement is idempotent
+// (IF NOT EXISTS), so a database created from the current
+// postgres_schema.sql records the same state without re-applying it.
+func (s *Store) migratePostgresPending(ctx context.Context) error {
+	names, err := pgMigrationNames()
+	if err != nil {
+		return err
+	}
+	if len(names) == 0 {
+		return nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fault.WrapInternal(err, "begin schema transaction")
+		return fault.WrapInternal(err, "begin postgres migration transaction")
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -341,25 +442,80 @@ func (s *Store) migratePostgres(ctx context.Context) error {
 			panic(p)
 		}
 	}()
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations WHERE version = $1`, pgSchemaVersion).Scan(&n); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, pgMigrationLockKey); err != nil {
+		_ = tx.Rollback()
+		return fault.WrapInternal(err, "take postgres migration lock")
+	}
+	applied := map[int64]string{}
+	rows, err := tx.QueryContext(ctx, `SELECT version, name FROM schema_migrations WHERE version > $1`, pgSchemaVersion)
+	if err != nil {
 		_ = tx.Rollback()
 		return fault.WrapInternal(err, "read schema_migrations")
 	}
-	if n == 0 {
-		if _, err := tx.ExecContext(ctx, postgresSchema); err != nil {
+	for rows.Next() {
+		var v int64
+		var recorded string
+		if err := rows.Scan(&v, &recorded); err != nil {
+			_ = rows.Close()
 			_ = tx.Rollback()
-			return fault.WrapInternal(err, "apply postgres schema")
+			return fault.WrapInternal(err, "scan schema_migrations")
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)`, pgSchemaVersion, "postgres_schema.sql", time.Now().UnixMilli()); err != nil {
+		applied[v] = recorded
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		_ = tx.Rollback()
+		return fault.WrapInternal(err, "read schema_migrations")
+	}
+	_ = rows.Close()
+	for _, name := range names {
+		version, err := strconv.ParseInt(strings.SplitN(name, "_", 2)[0], 10, 64)
+		if err != nil {
 			_ = tx.Rollback()
-			return fault.WrapInternal(err, "record postgres schema")
+			return fmt.Errorf("postgres migration %q: bad version prefix", name)
+		}
+		if recorded, done := applied[version]; done {
+			if recorded != name {
+				_ = tx.Rollback()
+				return fault.New(fault.CodeInvalidInput, "migration ledger records version %d as %s but this build embeds %s; the database was migrated by a different build", version, recorded, name)
+			}
+			continue
+		}
+		body, err := pgMigrationFS.ReadFile("postgres_migrations/" + name)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+			_ = tx.Rollback()
+			return fault.WrapInternal(err, "apply postgres migration %s", name)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES ($1, $2, $3)`, version, name, time.Now().UnixMilli()); err != nil {
+			_ = tx.Rollback()
+			return fault.WrapInternal(err, "record postgres migration %s", name)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fault.WrapInternal(err, "commit schema transaction")
+		return fault.WrapInternal(err, "commit postgres migrations")
 	}
 	return nil
+}
+
+// pgMigrationNames lists the embedded postgres migration file names in
+// version order.
+func pgMigrationNames() ([]string, error) {
+	entries, err := fs.ReadDir(pgMigrationFS, "postgres_migrations")
+	if err != nil {
+		return nil, fault.WrapInternal(err, "read postgres migrations")
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // --- small conversion helpers shared by the query files ---
@@ -389,15 +545,20 @@ func wrapInternal(err error, what string) error {
 	return fault.WrapInternal(err, "%s", what)
 }
 
-// IsUniqueViolation reports whether err is a UNIQUE/PRIMARY KEY conflict.
-// Callers use it to retry random-ID generation on the (astronomically rare)
-// collision instead of surfacing an internal error.
+// IsUniqueViolation reports whether err is a UNIQUE/PRIMARY KEY conflict,
+// through any fault wrap in between. Callers use it to retry random-ID
+// generation on the (astronomically rare) collision and to converge on
+// an existing row after a lost insert race, instead of surfacing an
+// internal error.
 func IsUniqueViolation(err error) bool {
-	if err == nil {
-		return false
+	for err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
+			return pgErr.Code == "23505" // unique_violation
+		}
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return true
+		}
+		err = errors.Unwrap(err)
 	}
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
-		return pgErr.Code == "23505" // unique_violation
-	}
-	return strings.Contains(err.Error(), "UNIQUE constraint failed")
+	return false
 }

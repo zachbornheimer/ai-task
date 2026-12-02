@@ -26,17 +26,19 @@ func scanProject(sc interface{ Scan(...any) error }) (project.Project, error) {
 	return p, nil
 }
 
-// InsertProject stores a new project. A UNIQUE violation on root_path means
-// the directory is already registered.
+// InsertProject stores a new project, together with the name comparison
+// key the storage layer's rootless-name uniqueness depends on. A UNIQUE
+// violation means the id, the root path, or the rootless name is already
+// registered.
 func (t *Tx) InsertProject(p project.Project) error {
 	var root any
 	if p.RootPath != "" {
 		root = p.RootPath
 	}
-	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO projects (`+projectColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, root, p.PlanRev, p.TargetBranch, p.WorkspaceRoot, p.MaxAttempts, p.RetryCooldown.Milliseconds(), ms(p.CreatedAt), ms(p.UpdatedAt))
+	_, err := t.tx.ExecContext(t.ctx, `INSERT INTO projects (`+projectColumns+`, name_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, root, p.PlanRev, p.TargetBranch, p.WorkspaceRoot, p.MaxAttempts, p.RetryCooldown.Milliseconds(), ms(p.CreatedAt), ms(p.UpdatedAt), project.NameKey(p.Name))
 	if IsUniqueViolation(err) {
-		return fault.Wrap(err, fault.CodeInvalidInput, "project id or root path already registered")
+		return fault.Wrap(err, fault.CodeInvalidInput, "project id, root path, or rootless name already registered")
 	}
 	return wrapInternal(err, "insert project")
 }
@@ -141,10 +143,10 @@ func (t *Tx) UpdateProject(p project.Project, now time.Time) error {
 	if p.RootPath != "" {
 		root = p.RootPath
 	}
-	res, err := t.tx.ExecContext(t.ctx, `UPDATE projects SET name = ?, root_path = ?, target_branch = ?, workspace_root = ?, max_attempts = ?, retry_cooldown_ms = ?, updated_at = ? WHERE id = ?`,
-		p.Name, root, p.TargetBranch, p.WorkspaceRoot, p.MaxAttempts, p.RetryCooldown.Milliseconds(), ms(now), p.ID)
+	res, err := t.tx.ExecContext(t.ctx, `UPDATE projects SET name = ?, name_key = ?, root_path = ?, target_branch = ?, workspace_root = ?, max_attempts = ?, retry_cooldown_ms = ?, updated_at = ? WHERE id = ?`,
+		p.Name, project.NameKey(p.Name), root, p.TargetBranch, p.WorkspaceRoot, p.MaxAttempts, p.RetryCooldown.Milliseconds(), ms(now), p.ID)
 	if IsUniqueViolation(err) {
-		return fault.Wrap(err, fault.CodeInvalidInput, "root path already registered to another project")
+		return fault.Wrap(err, fault.CodeInvalidInput, "root path or rootless name already registered to another project")
 	}
 	if err != nil {
 		return wrapInternal(err, "update project")
