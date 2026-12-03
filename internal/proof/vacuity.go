@@ -38,7 +38,7 @@ func runVacuity(spec ProofSpec) error {
 	case encodedPayload.MatchString(subject):
 		return fault.New(fault.CodeInvalidInput, "encoded payload: run %.40q embeds encoded or evaluated code (base64, exec(, eval)", subject)
 	case len(subject) > maxRunArgLen:
-		return fault.New(fault.CodeInvalidInput, "too long: run %.40q... is %d chars, limit %d", subject, len(subject), maxRunArgLen)
+		return fault.New(fault.CodeInvalidInput, "too long: run %.40q... is %d chars, limit %d (%d over); %s", subject, len(subject), maxRunArgLen, len(subject)-maxRunArgLen, tooLongRemedy)
 	case isNoOp(subject):
 		return fault.New(fault.CodeInvalidInput, "no-op: run %q cannot fail, so it proves nothing; run a command that checks this outcome", subject)
 	case spec.Size == SizeSmall && goTestCmd.MatchString(subject) && !runFilter.MatchString(subject):

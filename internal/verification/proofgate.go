@@ -31,5 +31,5 @@ func ProofGate(spec proof.ProofSpec) (CheckSpec, error) {
 	if err != nil {
 		return CheckSpec{}, err
 	}
-	return CheckSpec{ID: ProofCheckID, Command: argv, Required: true}, nil
+	return CheckSpec{ID: ProofCheckID, Command: argv, Dir: spec.Options[proof.DirOption], Required: true}, nil
 }

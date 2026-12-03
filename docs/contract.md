@@ -102,7 +102,7 @@ proofs verbatim.
 
 | Preset                                           | Passes when                                                                                                            | Size   |
 | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------ |
-| `run: CMD [expect=REGEX]`                        | argv exits 0 and stdout matches `expect`; `sh -c` only for shell syntax; args capped at 300 chars, no encoded payloads | small  |
+| `run: CMD [expect=REGEX] [dir=PATH]`             | argv exits 0 and stdout matches `expect`, run in `dir` (absolute, `~/`, or relative to the workspace); `sh -c` only for shell syntax; args capped at 1000 chars (the error states the overage; use `dir=` or a script file), no encoded payloads | small  |
 | `ci`                                             | `mise run ci`, else `make ci`, exits 0                                                                                 | large  |
 | `lint`                                           | `mise run lint`, else `make lint`, exits 0                                                                             | medium |
 | `build`                                          | `mise run build`, else `make build`, exits 0                                                                           | medium |

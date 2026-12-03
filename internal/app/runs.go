@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/zachbornheimer/ai-task/internal/discard"
@@ -145,7 +144,7 @@ func (e *Engine) execStep(ctx context.Context, dir string, step verification.Ste
 		return e.execEvaluator(ctx, dir, step, ev, run)
 	}
 	spec := stepSpec(c, run.size)
-	cmd := proof.Command{Argv: c.Command, Dir: filepath.Join(dir, c.Dir), Env: append(checkEnv(dir), run.env...), Cap: shortest(c.Timeout, run.suiteLeft)}
+	cmd := proof.Command{Argv: c.Command, Dir: proof.ResolveDir(dir, c.Dir), Env: append(checkEnv(dir), run.env...), Cap: shortest(c.Timeout, run.suiteLeft)}
 	logFile, logPath := openCheckLog(run.logDir, c.ID)
 	if logFile != nil {
 		defer func() { _ = logFile.Close() }() // advisory log: the check result is authoritative

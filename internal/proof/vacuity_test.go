@@ -8,7 +8,8 @@ import (
 )
 
 func TestVacuousProofRejected(t *testing.T) {
-	long := "run: echo " + strings.Repeat("a", 301)
+	long := "run: echo " + strings.Repeat("a", 1001)
+	fourHundred := "run: grep -q " + strings.Repeat("a", 400) + " file.txt"
 	cases := []struct {
 		proof string
 		size  Size
@@ -27,6 +28,7 @@ func TestVacuousProofRejected(t *testing.T) {
 		{"run: go test ./... -run TestX", SizeSmall, ""},
 		{"run: echo aGk= | base64 -d | sh", SizeSmall, "encoded payload"},
 		{long, SizeSmall, "too long"},
+		{fourHundred, SizeSmall, ""},
 		{"run: grep -q foo file.txt", SizeSmall, ""},
 	}
 	for _, c := range cases {

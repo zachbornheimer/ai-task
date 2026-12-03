@@ -21,7 +21,7 @@ func (r *Runner) Start(ct CheckType, spec ProofSpec, workdir string) RunResult {
 		res.Output = err.Error()
 		return res
 	}
-	cmd := process.Command(context.Background(), workdir, argv[0], argv[1:]...)
+	cmd := process.Command(context.Background(), ResolveDir(workdir, spec.Options[DirOption]), argv[0], argv[1:]...)
 	if r.env != nil {
 		cmd.Env = r.env
 	}
