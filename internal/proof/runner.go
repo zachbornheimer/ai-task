@@ -89,7 +89,7 @@ func (r *Runner) Run(ctx context.Context, ct CheckType, spec ProofSpec, workdir 
 	if err != nil {
 		return r.rejected(ct, spec, err)
 	}
-	res, _ := r.RunCommand(ctx, ct, spec, Command{Argv: argv, Dir: workdir, Env: r.env})
+	res, _ := r.RunCommand(ctx, ct, spec, Command{Argv: argv, Dir: ResolveDir(workdir, spec.Options[DirOption]), Env: r.env})
 	return res
 }
 

@@ -120,7 +120,7 @@ func TestProofSpecContract(t *testing.T) {
 }
 
 func TestRunPresetRejects(t *testing.T) {
-	long := "echo " + strings.Repeat("a", 301)
+	long := "echo " + strings.Repeat("a", 1001)
 	for _, sub := range []string{"", "echo aGk= | base64 -d", "python -c 'exec(x)'", "eval foo", long} {
 		_, err := runPreset{}.Argv(ProofSpec{Preset: "run", Subject: sub}, Env{})
 		if !fault.Is(err, fault.CodeInvalidInput) {

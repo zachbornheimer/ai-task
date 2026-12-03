@@ -1,16 +1,40 @@
 package proof
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/zachbornheimer/ai-task/internal/fault"
 )
 
-// maxRunArgLen caps one argument of a raw command; longer ones smuggle code.
-const maxRunArgLen = 300
+// maxRunArgLen caps one argument of a raw command, which keeps a check
+// reviewable; longer ones smuggle code. Anything longer belongs in a script file.
+const maxRunArgLen = 1000
 
 const shellSyntax = "|;>$"
+
+// DirOption is the run option that sets the directory the command runs in.
+const DirOption = "dir"
+
+const tooLongRemedy = "use dir=PATH to run in another directory instead of spelling the path, or put the command in a script file"
+
+// ResolveDir is the directory a check runs in: base when dir is empty, dir
+// itself when absolute, ~/... under the home directory, else dir under base.
+func ResolveDir(base, dir string) string {
+	switch {
+	case dir == "":
+		return base
+	case dir == "~" || strings.HasPrefix(dir, "~/"):
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, dir[1:])
+		}
+	case filepath.IsAbs(dir):
+		return dir
+	}
+	return filepath.Join(base, dir)
+}
 
 var (
 	encodedPayload = regexp.MustCompile(`base64|exec\(|eval `)
@@ -23,7 +47,7 @@ type runPreset struct{}
 
 func (runPreset) Name() string      { return "run" }
 func (runPreset) Subject() string   { return "COMMAND" }
-func (runPreset) Options() []string { return []string{"expect"} }
+func (runPreset) Options() []string { return []string{"expect", DirOption} }
 func (runPreset) DefaultSize() Size { return SizeSmall }
 
 func (runPreset) Argv(spec ProofSpec, _ Env) ([]string, error) {
@@ -50,7 +74,7 @@ func (runPreset) Argv(spec ProofSpec, _ Env) ([]string, error) {
 func checked(argv []string, subject string) ([]string, error) {
 	for _, a := range argv {
 		if len(a) > maxRunArgLen {
-			return nil, fault.New(fault.CodeInvalidInput, "run %.40q...: argument is %d chars, limit %d", subject, len(a), maxRunArgLen)
+			return nil, fault.New(fault.CodeInvalidInput, "run %.40q...: argument is %d chars, limit %d (%d over); %s", subject, len(a), maxRunArgLen, len(a)-maxRunArgLen, tooLongRemedy)
 		}
 	}
 	return argv, nil
