@@ -330,6 +330,12 @@ func (c *ctxt) releaseToken(ctx context.Context, sub string, positional []string
 	if err != nil {
 		return "", err
 	}
+	// A task id carries no authority of its own, so it is ambient discovery:
+	// a declared runtime whose registration is missing or stale fails closed,
+	// the same as a tokenless release.
+	if c.env.Getenv("ATASK_RUNTIME_ROOT") != "" && !c.runtimeBound {
+		return "", fault.New(fault.CodeInvalidSession, "interactive runtime registration is missing or stale; ambient claim discovery refused")
+	}
 	e, err := c.engine(ctx)
 	if err != nil {
 		return "", err
