@@ -117,6 +117,7 @@ If the claim expires:
 To hand work back:
   atask log --next "..."
   atask claim release --note "..."
+  atask claim release TASK_ID   the live claim of that id made from this directory
 
 The next worker receives current task state through atask context ID.
 

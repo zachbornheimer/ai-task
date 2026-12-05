@@ -395,7 +395,7 @@ atask show [ID] [--full]
 atask claim [ID] [--wait]
 atask claim --group REF [--wait]
 atask claim renew [token]
-atask claim release [token] [--note ...] [--failed]
+atask claim release [token|TASK_ID] [--note ...] [--failed]
 atask log --done ... --next ... --learned ... --note ...
 atask verify proof|regression|complete
 atask verify cancel [token]             force-close this session's running verification

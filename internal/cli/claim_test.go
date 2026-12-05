@@ -88,3 +88,96 @@ func isRenewEnvelope(out string) bool {
 	_, hasTask := keys["task"]
 	return hasLease && !hasTask
 }
+
+func TestReleaseByTaskIDNamesSharedDirectoryClaims(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "at.db")
+	cwd := t.TempDir()
+	elsewhere := t.TempDir()
+	getenv := func(k string) string {
+		if k == "ATASK_DB" {
+			return db
+		}
+		return ""
+	}
+	runIn := func(dir string, args ...string) (int, string, string) {
+		t.Helper()
+		var out, errb bytes.Buffer
+		code := Main(Env{Args: args, Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errb, Cwd: dir, Getenv: getenv})
+		return code, out.String(), errb.String()
+	}
+	run := func(args ...string) (int, string, string) { return runIn(cwd, args...) }
+
+	var ids []string
+	for _, title := range []string{"first scratch", "second scratch"} {
+		code, out, errOut := run("--json", "add", title, "--proof", "run: go version", "--regression", "run: go version")
+		if code != ExitOK {
+			t.Fatalf("add %s: %d %s", title, code, errOut)
+		}
+		var added struct {
+			Result struct {
+				Task struct {
+					ID string `json:"id"`
+				} `json:"task"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(out), &added); err != nil || added.Result.Task.ID == "" {
+			t.Fatalf("add %s: %v %s", title, err, out)
+		}
+		ids = append(ids, added.Result.Task.ID)
+		if code, _, errOut = run("claim", added.Result.Task.ID); code != ExitOK {
+			t.Fatalf("claim %s: %d %s", added.Result.Task.ID, code, errOut)
+		}
+	}
+
+	// A third claim, made from another directory, must stay held when this
+	// directory names its id.
+	code, out, errOut := runIn(elsewhere, "--json", "add", "foreign scratch", "--proof", "run: go version", "--regression", "run: go version")
+	if code != ExitOK {
+		t.Fatalf("add foreign: %d %s", code, errOut)
+	}
+	var foreign struct {
+		Result struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(out), &foreign); err != nil || foreign.Result.Task.ID == "" {
+		t.Fatalf("add foreign: %v %s", err, out)
+	}
+	if code, _, errOut = runIn(elsewhere, "claim", foreign.Result.Task.ID); code != ExitOK {
+		t.Fatalf("claim foreign: %d %s", code, errOut)
+	}
+
+	code, _, errOut = run("claim", "release", "--note", "scratch")
+	if code == ExitOK || !strings.Contains(errOut, "several claims were made from this directory") {
+		t.Fatalf("tokenless release: %d %s", code, errOut)
+	}
+	for _, id := range ids {
+		if !strings.Contains(errOut, id+"=sess-") {
+			t.Fatalf("refusal must name a token for %s:\n%s", id, errOut)
+		}
+	}
+	if strings.Contains(errOut, foreign.Result.Task.ID) {
+		t.Fatalf("refusal names a claim from another directory:\n%s", errOut)
+	}
+
+	code, _, errOut = run("claim", "release", foreign.Result.Task.ID, "--note", "scratch")
+	if code == ExitOK || !strings.Contains(errOut, "NOT_FOUND") {
+		t.Fatalf("release of a claim made elsewhere: %d %s", code, errOut)
+	}
+	code, out, errOut = runIn(elsewhere, "--json", "show", foreign.Result.Task.ID)
+	if code != ExitOK || !strings.Contains(out, "\"claimed\"") {
+		t.Fatalf("foreign claim must still be held: %d %s %s", code, out, errOut)
+	}
+
+	// The id alone releases the claim made from this directory.
+	code, out, errOut = run("claim", "release", ids[0], "--note", "scratch")
+	if code != ExitOK || !strings.Contains(out, "Released "+ids[0]) {
+		t.Fatalf("release %s: %d %s %s", ids[0], code, out, errOut)
+	}
+	code, out, errOut = run("claim", "release", "--note", "scratch")
+	if code != ExitOK || !strings.Contains(out, "Released "+ids[1]) {
+		t.Fatalf("one claim left, tokenless release of %s: %d %s %s", ids[1], code, out, errOut)
+	}
+}

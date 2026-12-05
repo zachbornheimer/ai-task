@@ -20,7 +20,7 @@ import (
 )
 
 func init() {
-	register("claim", "claim work: atask claim [REF] [--wait] | atask claim --group REF [--wait] | atask claim renew [token|-] | atask claim release [token|-] [--note ..] [--failed]", runClaim)
+	register("claim", "claim work: atask claim [REF] [--wait] | atask claim --group REF [--wait] | atask claim renew [token|-] | atask claim release [token|TASK_ID|-] [--note ..] [--failed]", runClaim)
 	register("log", "record progress under the current session: atask log --done .. --next .. --learned .. --note ..", runLog)
 	register("verify", "run checks under the current session: atask verify proof|regression|complete|cancel", runVerify)
 }
@@ -286,7 +286,7 @@ func (c *ctxt) claimSub(ctx context.Context, sub string, args []string) error {
 		}{count}
 		return c.emit(out, func(w io.Writer) { say(w, "✓ Renewed %d runtime claims\n", count) })
 	}
-	tok, err := c.token(ctx, c.args)
+	tok, err := c.releaseToken(ctx, sub, c.args)
 	if err != nil {
 		return err
 	}
@@ -316,6 +316,29 @@ func (c *ctxt) claimSub(ctx context.Context, sub string, args []string) error {
 			}
 		})
 	}
+}
+
+// releaseToken resolves the claim to give back. renew keeps the token
+// sources. release also accepts one task id, and then only the live claim
+// of that id made from this directory: a claim made elsewhere has no token
+// here, so it stays unreleasable.
+func (c *ctxt) releaseToken(ctx context.Context, sub string, positional []string) (execution.Token, error) {
+	if sub != "release" || len(positional) != 1 || !task.IsID(positional[0]) {
+		return c.token(ctx, positional)
+	}
+	id, err := task.ParseID(positional[0])
+	if err != nil {
+		return "", err
+	}
+	e, err := c.engine(ctx)
+	if err != nil {
+		return "", err
+	}
+	s, ok := e.LiveClaimFromCwd(ctx, id)
+	if !ok {
+		return "", fault.New(fault.CodeNotFound, "no live claim of %s was made from this directory; pass its token, or release it from the directory it was claimed in", id)
+	}
+	return s.Token, c.guardWorkspace(ctx, s.Token)
 }
 
 func runLog(ctx context.Context, c *ctxt, args []string) error {

@@ -57,9 +57,46 @@ func (e *Engine) liveSessions(ctx context.Context) []workspace.StoredSession {
 	return out
 }
 
+// AmbiguousClaims reports several live rootless claims from one directory.
+// Each names the task and the token that releases it, so the caller does
+// not have to read the session files to tell them apart.
+type AmbiguousClaims struct {
+	Claims []ClaimToken
+}
+
+// ClaimToken is one live claim and the token that authorises it.
+type ClaimToken struct {
+	TaskID string
+	Token  string
+}
+
+func (a AmbiguousClaims) Error() string { return a.asFault().Error() }
+
+func (a AmbiguousClaims) Unwrap() error { return a.asFault() }
+
+// asFault is the coded form: one "task=token" pair per live claim, so a
+// caller holding only the ids can release without reading session files.
+func (a AmbiguousClaims) asFault() *fault.Error {
+	parts := make([]string, len(a.Claims))
+	for i, c := range a.Claims {
+		parts[i] = c.TaskID + "=" + c.Token
+	}
+	return fault.New(fault.CodeInvalidInput, "several claims were made from this directory; pass one token, or `atask claim release <task-id>` for one of them (%s)", strings.Join(parts, ", "))
+}
+
+// ambiguousClaims is the refusal for several live claims from this directory.
+func ambiguousClaims(found []workspace.StoredSession) error {
+	claims := make([]ClaimToken, len(found))
+	for i, v := range found {
+		claims[i] = ClaimToken{TaskID: v.TaskID, Token: v.Token}
+	}
+	sort.Slice(claims, func(i, j int) bool { return claims[i].TaskID < claims[j].TaskID })
+	return AmbiguousClaims{Claims: claims}
+}
+
 // AmbientToken returns the token of the one live rootless claim made from
 // this engine's directory, or "" when there is none. Several claims from
-// one directory are ambiguous: the caller must pass the token.
+// one directory are ambiguous: the error names each task and its token.
 func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 	if e.cwd == "" {
 		return "", nil
@@ -71,16 +108,13 @@ func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 	case 1:
 		return execution.Token(found[0].Token), nil
 	}
-	ids := make([]string, len(found))
-	for i, v := range found {
-		ids[i] = v.TaskID
-	}
-	sort.Strings(ids)
-	return "", fault.New(fault.CodeInvalidInput, "several claims were made from this directory; pass the token (tasks: %s)", strings.Join(ids, ", "))
+	return "", ambiguousClaims(found)
 }
 
-// liveClaimFromCwd returns the live claim of id made from this directory.
-func (e *Engine) liveClaimFromCwd(ctx context.Context, id task.ID) (Session, bool) {
+// LiveClaimFromCwd returns the live claim of id made from this directory.
+// A claim made from another directory is absent, so naming the id does not
+// release a claim this directory does not hold.
+func (e *Engine) LiveClaimFromCwd(ctx context.Context, id task.ID) (Session, bool) {
 	v, ok := e.sessions().Find(e.cwd, string(id))
 	if !ok || !e.runtime.Allows(v.Runtime) || !e.live(ctx, execution.Token(v.Token)) {
 		return Session{}, false

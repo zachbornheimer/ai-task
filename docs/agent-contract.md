@@ -167,7 +167,7 @@ atask show [REF] current claim, or a particular task
 atask claim [REF] [--wait] one atomic leased attempt; prints the token once
 atask claim --group REF [--wait] the same, for the oldest claimable task beneath a group
 atask claim renew [token|-] extend the lease (inside the worktree no token is needed)
-atask claim release [token|-] [--note ..] [--failed]
+atask claim release [token|TASK_ID|-] [--note ..] [--failed]
 atask log --done .. --next .. --learned .. --note .. (token: see Token transport)
 atask verify proof | regression | complete [--reverify] (same token sources)
 
@@ -354,7 +354,7 @@ project as `id (root path)`; retry with the id. The exact selector
 
 ## Token transport
 
-The claim JSON field is `result.token` (`result.session.token` after `add --claim`). `log`, `verify`, `claim renew` and `claim release` accept it identically from the worktree, `ATASK_SESSION`, or one positional `TOKEN` (`-` reads stdin). `log` and `verify` take no task id; any other positional is a usage error, never `malformed session token`.
+The claim JSON field is `result.token` (`result.session.token` after `add --claim`). `log`, `verify`, `claim renew` and `claim release` accept it identically from the worktree, `ATASK_SESSION`, or one positional `TOKEN` (`-` reads stdin). `claim release` also accepts one task id, and then only for the live claim of that id made from the working directory; an id claimed elsewhere is `NOT_FOUND`. When several claims were made from the directory, a tokenless command refuses with `INVALID_INPUT` and names each task and its token (`task-id=sess-…`). `log` and `verify` take no task id; any other positional is a usage error, never `malformed session token`.
 
 `claim` is the only command that prints a token, and it also stores the
 token inside the task worktree's private Git directory
