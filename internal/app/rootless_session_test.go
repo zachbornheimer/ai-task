@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,12 +111,27 @@ func TestRootlessClaimsFromOneCwdNeedExplicitToken(t *testing.T) {
 		}
 	}
 	_, err := e.AmbientToken(ctx)
-	if fault.CodeOf(err) != fault.CodeInvalidInput || !strings.Contains(err.Error(), "several claims were made from this directory; pass the token") {
+	if fault.CodeOf(err) != fault.CodeInvalidInput || !strings.Contains(err.Error(), "several claims were made from this directory") {
 		t.Fatalf("want several-claims INVALID_INPUT, got %v", err)
 	}
+	var named app.AmbiguousClaims
+	if !errors.As(err, &named) {
+		t.Fatalf("error must be AmbiguousClaims, got %T", err)
+	}
+	got := map[string]string{}
+	for _, c := range named.Claims {
+		got[c.TaskID] = c.Token
+	}
 	for _, id := range ids {
-		if !strings.Contains(err.Error(), string(id)) {
-			t.Fatalf("error must list %s: %v", id, err)
+		tok := got[string(id)]
+		if _, perr := execution.ParseToken(tok); perr != nil {
+			t.Fatalf("error must name a token for %s, got %q: %v", id, tok, err)
+		}
+		if !strings.Contains(err.Error(), string(id)+"="+tok) {
+			t.Fatalf("error text must pair %s with its token: %v", id, err)
+		}
+		if err := e.Release(ctx, app.ReleaseRequest{Token: execution.Token(tok)}); err != nil {
+			t.Fatalf("token named for %s does not release it: %v", id, err)
 		}
 	}
 }

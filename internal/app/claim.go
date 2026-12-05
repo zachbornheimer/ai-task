@@ -141,7 +141,7 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 		return Session{}, err
 	}
 	if req.TaskID != nil {
-		if s, ok := e.liveClaimFromCwd(ctx, *req.TaskID); ok {
+		if s, ok := e.LiveClaimFromCwd(ctx, *req.TaskID); ok {
 			return s, nil
 		}
 	}

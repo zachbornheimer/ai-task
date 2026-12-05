@@ -21,7 +21,7 @@ atask claim [TASK_ID] [--wait]
 atask claim --group REF [--wait]
 atask claim renew [TOKEN|-]
 atask claim renew --runtime   # private interactive runtime's rootless claims; no tokens emitted
-atask claim release [TOKEN|-] [--note TEXT] [--failed]
+atask claim release [TOKEN|TASK_ID|-] [--note TEXT] [--failed]
 
 atask log [--done TEXT] [--next TEXT] [--learned TEXT] [--note TEXT]
 
@@ -397,7 +397,7 @@ const (
   claim that is still provisioning renews the window, so its worktree build
   may take longer than the window without ending the attempt. The
   token is discoverable from the task worktree;
-  a rootless claim's token is also stored under the state dir keyed by the claim directory, so log, verify, renew and release work from that directory;
+  a rootless claim's token is also stored under the state dir keyed by the claim directory, so log, verify, renew and release work from that directory. Several live claims from one directory make a tokenless command ambiguous: the refusal names each task and the token that releases it (`task-id=sess-…`). `claim release TASK_ID` releases the one live claim of that id made from the working directory, and refuses an id claimed elsewhere;
   elsewhere it is passed explicitly or via `ATASK_SESSION`. A rootless claim's
   workspace is the claiming directory, not the directory the task was filed
   from: its proof, regression and on-complete actions run there, and a
