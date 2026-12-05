@@ -100,12 +100,28 @@ func TestRuntimeStaleContextCannotReleaseLegacyClaimByID(t *testing.T) {
 		t.Fatalf("claim id missing: %v %s", err, out)
 	}
 	id := claim.Result.Task.ID
-	code, out, errout = run(root, registration.Session, "claim", "release", id, "--note", "stale")
+	code, out, errout = run(root, "unregistered", "claim", "release", id, "--note", "stale")
 	if code == 0 || !strings.Contains(errout, "ambient claim discovery refused") {
 		t.Fatalf("stale runtime released %s by id: %d %s %s", id, code, out, errout)
+	}
+	code, out, errout = run(root, registration.Session, "claim", "release", id)
+	if code == 0 || !strings.Contains(errout, "NOT_FOUND") {
+		t.Fatalf("foreign runtime released legacy claim: %d %s %s", code, out, errout)
 	}
 	code, out, errout = legacy("--json", "show", id)
 	if code != 0 || !strings.Contains(out, "\"claimed\"") {
 		t.Fatalf("legacy claim must still be held: %d %s %s", code, out, errout)
+	}
+	owner := func(args ...string) (int, string, string) { return run(root, registration.Session, args...) }
+	code, out, errout = addClaimed(t, owner, "runtime owner", "--proof", "run: go version", "--regression", "run: go version")
+	if code != 0 {
+		t.Fatalf("runtime claim: %d %s %s", code, out, errout)
+	}
+	if err := json.Unmarshal([]byte(out), &claim); err != nil || claim.Result.Task.ID == "" {
+		t.Fatalf("runtime claim id: %v %s", err, out)
+	}
+	code, out, errout = owner("claim", "release", claim.Result.Task.ID)
+	if code != 0 {
+		t.Fatalf("owning runtime cannot release by id: %d %s %s", code, out, errout)
 	}
 }
