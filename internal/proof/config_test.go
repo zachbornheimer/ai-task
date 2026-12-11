@@ -111,8 +111,8 @@ func TestLoadSandboxConfig(t *testing.T) {
 	if cfg, err := LoadSandboxConfig(filepath.Join(dir, "missing.toml")); err != nil || cfg.Mode != process.SandboxStrict {
 		t.Fatalf("default: %+v %v", cfg, err)
 	}
-	cfg, err := LoadSandboxConfig(write("[sandbox]\nmode = \"none\"\nextra_write = [\"~/x\"]\n"))
-	if err != nil || cfg.Mode != process.SandboxNone || len(cfg.ExtraWrite) != 1 {
+	cfg, err := LoadSandboxConfig(write("[sandbox]\nmode = \"none\"\nextra_write = [\"~/x\"]\nextra_read = [\"~/Library/Keychains/login.keychain-db\"]\n"))
+	if err != nil || cfg.Mode != process.SandboxNone || len(cfg.ExtraWrite) != 1 || len(cfg.ExtraRead) != 1 {
 		t.Fatalf("%+v %v", cfg, err)
 	}
 	if _, err := LoadSandboxConfig(write("[sandbox]\nmode = \"loose\"\n")); err == nil {

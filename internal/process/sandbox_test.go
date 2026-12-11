@@ -158,3 +158,22 @@ func TestProfileOrdersDeniesBeforeAllows(t *testing.T) {
 		}
 	}
 }
+
+func TestProfileGrantsOneNamedFileNotItsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "login.keychain-db")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := (&Sandbox{
+		Home: "/h", Unreadable: []string{dir},
+		ReadableFiles: []string{secret, dir},
+	}).Profile()
+	want := `(allow file-read* (literal "` + secret + `"))`
+	if !strings.Contains(p, want) {
+		t.Fatalf("profile lacks %q:\n%s", want, p)
+	}
+	if strings.Contains(p, `(allow file-read* (literal "`+dir+`"))`) || strings.Contains(p, `(allow file-read* (subpath "`+dir+`"))`) {
+		t.Fatalf("directory grant leaked into profile:\n%s", p)
+	}
+}

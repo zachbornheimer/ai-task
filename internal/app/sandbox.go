@@ -44,8 +44,17 @@ var goCaches = sync.OnceValue(func() []string {
 })
 
 // sandboxPolicy builds the confinement of a check running in dir with env.
+// sandboxHome is the home the policy denies under. Tests set
+// ATASK_SANDBOX_HOME so a grant can be proved without the real keychain.
+func sandboxHome() (string, error) {
+	if home := os.Getenv("ATASK_SANDBOX_HOME"); home != "" {
+		return home, nil
+	}
+	return os.UserHomeDir()
+}
+
 func sandboxPolicy(cfg proof.SandboxConfig) proof.SandboxPolicy {
-	home, err := os.UserHomeDir()
+	home, err := sandboxHome()
 	if err != nil {
 		return func(string, []string) *process.Sandbox { return &process.Sandbox{Mode: cfg.Mode} }
 	}
@@ -59,14 +68,19 @@ func sandboxPolicy(cfg proof.SandboxConfig) proof.SandboxPolicy {
 		writable = append(writable, goCaches()...)
 		writable = append(writable, dir, tmp, gitCommonDir(dir))
 		writable = append(writable, envValues(env, "TMPDIR", "ATASK_CHECK_DIR")...)
+		var readableFiles []string
 		for _, extra := range cfg.ExtraWrite {
 			writable = append(writable, expandHome(home, extra))
+		}
+		for _, extra := range cfg.ExtraRead {
+			readableFiles = append(readableFiles, expandHome(home, extra))
 		}
 		return &process.Sandbox{
 			Mode: cfg.Mode, Home: home,
 			Writable: withoutEmpty(writable), Unreadable: underHome(home, unreadableUnderHome),
 			UnreadablePrefixes: underHome(home, unreadablePrefixesUnderHome),
 			Readable:           withoutEmpty([]string{dir, tmp}),
+			ReadableFiles:      withoutEmpty(readableFiles),
 		}
 	}
 }
