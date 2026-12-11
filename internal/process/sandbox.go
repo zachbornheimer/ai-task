@@ -115,6 +115,12 @@ func (s *Sandbox) Profile() string {
 			continue
 		}
 		fmt.Fprintf(&b, "(allow file-read* %s)\n", literalPath(p))
+		// The parent deny blocks metadata on every directory on the way.
+		// Re-allow metadata only, so the file can be opened without listing
+		// or reading its neighbors.
+		for dir := filepath.Dir(p); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+			fmt.Fprintf(&b, "(allow file-read-metadata %s)\n", literalPath(dir))
+		}
 	}
 	return b.String()
 }

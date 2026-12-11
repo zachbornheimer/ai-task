@@ -44,17 +44,8 @@ var goCaches = sync.OnceValue(func() []string {
 })
 
 // sandboxPolicy builds the confinement of a check running in dir with env.
-// sandboxHome is the home the policy denies under. Tests set
-// ATASK_SANDBOX_HOME so a grant can be proved without the real keychain.
-func sandboxHome() (string, error) {
-	if home := os.Getenv("ATASK_SANDBOX_HOME"); home != "" {
-		return home, nil
-	}
-	return os.UserHomeDir()
-}
-
 func sandboxPolicy(cfg proof.SandboxConfig) proof.SandboxPolicy {
-	home, err := sandboxHome()
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return func(string, []string) *process.Sandbox { return &process.Sandbox{Mode: cfg.Mode} }
 	}
