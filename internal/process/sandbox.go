@@ -46,6 +46,9 @@ type Sandbox struct {
 	// Readable re-allows reads beneath an Unreadable path (the check's own
 	// directory lives inside one).
 	Readable []string
+	// ReadableFiles re-allows reads of those exact files, not their parent
+	// directories. A path that is a directory is ignored.
+	ReadableFiles []string
 	// LookPath finds sandbox-exec; nil means exec.LookPath.
 	LookPath func(string) (string, error)
 	// GOOS names the platform; empty means the running one.
@@ -107,6 +110,18 @@ func (s *Sandbox) Profile() string {
 	for _, p := range s.Readable {
 		fmt.Fprintf(&b, "(allow file-read* %s)\n", subpaths(p))
 	}
+	for _, p := range s.ReadableFiles {
+		if info, err := os.Stat(p); err != nil || info.IsDir() {
+			continue
+		}
+		fmt.Fprintf(&b, "(allow file-read* %s)\n", literalPath(p))
+		// The parent deny blocks metadata on every directory on the way.
+		// Re-allow metadata only, so the file can be opened without listing
+		// or reading its neighbors.
+		for dir := filepath.Dir(p); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+			fmt.Fprintf(&b, "(allow file-read-metadata %s)\n", literalPath(dir))
+		}
+	}
 	return b.String()
 }
 
@@ -136,6 +151,23 @@ func subpaths(path string) string {
 	parts := make([]string, len(forms))
 	for i, f := range forms {
 		parts[i] = fmt.Sprintf("(subpath %q)", f)
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return "(require-any " + strings.Join(parts, " ") + ")"
+}
+
+// literalPath matches path itself, not its children. A symlink also
+// matches its target, because Seatbelt compares real paths.
+func literalPath(path string) string {
+	forms := []string{path}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != path {
+		forms = append(forms, resolved)
+	}
+	parts := make([]string, len(forms))
+	for i, f := range forms {
+		parts[i] = fmt.Sprintf("(literal %q)", f)
 	}
 	if len(parts) == 1 {
 		return parts[0]

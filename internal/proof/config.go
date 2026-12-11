@@ -51,6 +51,7 @@ type configFile struct {
 		ExtraEnv   []string `toml:"extra_env"`
 		Mode       string   `toml:"mode"`
 		ExtraWrite []string `toml:"extra_write"`
+		ExtraRead  []string `toml:"extra_read"`
 	} `toml:"sandbox"`
 	Presets map[string]struct {
 		Command []string `toml:"command"`
@@ -182,6 +183,9 @@ func (p CustomPreset) Argv(spec ProofSpec, _ Env) ([]string, error) {
 type SandboxConfig struct {
 	Mode       process.SandboxMode
 	ExtraWrite []string
+	// ExtraRead names files a check may read even when they sit under a
+	// denied path. A directory is not a grant.
+	ExtraRead []string
 }
 
 // LoadSandboxConfig reads [sandbox] from the config file. A missing file or
@@ -203,5 +207,6 @@ func LoadSandboxConfig(path string) (SandboxConfig, error) {
 		return cfg, fault.New(fault.CodeInvalidInput, "config %s: [sandbox] mode %q must be \"strict\" or \"none\"", path, mode)
 	}
 	cfg.ExtraWrite = cf.Sandbox.ExtraWrite
+	cfg.ExtraRead = cf.Sandbox.ExtraRead
 	return cfg, nil
 }

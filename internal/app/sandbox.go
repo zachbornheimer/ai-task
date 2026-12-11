@@ -59,14 +59,19 @@ func sandboxPolicy(cfg proof.SandboxConfig) proof.SandboxPolicy {
 		writable = append(writable, goCaches()...)
 		writable = append(writable, dir, tmp, gitCommonDir(dir))
 		writable = append(writable, envValues(env, "TMPDIR", "ATASK_CHECK_DIR")...)
+		var readableFiles []string
 		for _, extra := range cfg.ExtraWrite {
 			writable = append(writable, expandHome(home, extra))
+		}
+		for _, extra := range cfg.ExtraRead {
+			readableFiles = append(readableFiles, expandHome(home, extra))
 		}
 		return &process.Sandbox{
 			Mode: cfg.Mode, Home: home,
 			Writable: withoutEmpty(writable), Unreadable: underHome(home, unreadableUnderHome),
 			UnreadablePrefixes: underHome(home, unreadablePrefixesUnderHome),
 			Readable:           withoutEmpty([]string{dir, tmp}),
+			ReadableFiles:      withoutEmpty(readableFiles),
 		}
 	}
 }

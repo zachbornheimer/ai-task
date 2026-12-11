@@ -196,11 +196,14 @@ paths on the machine. Those runs report `"sandboxed": false`.
 [sandbox]
 mode = "strict" # default; "none" runs checks unconfined
 extra_write = ["~/scratch"]
+extra_read = ["~/Library/Keychains/login.keychain-db"]
 ```
 
 Strict mode fails closed: without `sandbox-exec` the run fails `INVALID_INPUT`
 ("sandbox unavailable: ...") before any check starts. On other platforms
 checks run unconfined and report `"sandboxed": false`.
+
+`extra_read` names files a check may read even when they sit under a denied path. The grant is the file itself, not its directory: a directory entry is ignored, and a sibling of a granted file stays unreadable.
 
 A check that needs a host credential the sandbox withholds can never pass, so
 filing refuses it (`INVALID_INPUT`, naming the need) instead of storing a
