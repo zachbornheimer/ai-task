@@ -109,6 +109,11 @@ func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 // paths keep a symlinked or trailing-slash spelling of one directory from
 // missing the attempt, and the scan stops at two: the caller only has to tell
 // one candidate from several, and each further candidate costs a store read.
+//
+// A claim the runtime cannot resolve stops the scan instead of counting as a
+// miss: an unresolved candidate tells one from several no better than a
+// resolved one, and returning the single resolved candidate out of an
+// ambiguous set would adopt the wrong claim.
 func (e *Engine) workspaceSessions(ctx context.Context) ([]workspace.StoredSession, error) {
 	stored, err := e.sessions().AllChecked()
 	if err != nil {
@@ -128,7 +133,10 @@ func (e *Engine) workspaceSessions(ctx context.Context) ([]workspace.StoredSessi
 			continue
 		}
 		view, err := e.Whoami(ctx, tok)
-		if err != nil || view.Attempt == nil || view.Attempt.Workspace == "" {
+		if err != nil {
+			return nil, fault.Wrap(err, fault.CodeNotReady, "resolve the claim of task %s", v.TaskID)
+		}
+		if view.Attempt == nil || view.Attempt.Workspace == "" {
 			continue
 		}
 		if canonicalDir(view.Attempt.Workspace) == here {
