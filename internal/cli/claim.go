@@ -81,11 +81,19 @@ func (c *ctxt) directoryToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	tok, err := e.AmbientToken(ctx)
+	if err != nil || tok != "" {
+		return string(tok), err
+	}
+	// Discovery is asked first: a spawned worker session holds no registration
+	// of its own, but the workspace its claim's attempt owns is authority
+	// enough (AmbientToken selects nothing outside that directory). Only once
+	// nothing owns this directory does the declared-but-unbound runtime fail
+	// closed, so an unrelated descendant never adopts a claim.
 	if c.env.Getenv("ATASK_RUNTIME_ROOT") != "" && !c.runtimeBound {
 		return "", fault.New(fault.CodeInvalidSession, "interactive runtime registration is missing or stale; ambient claim discovery refused")
 	}
-	tok, err := e.AmbientToken(ctx)
-	return string(tok), err
+	return "", nil
 }
 
 // guardWorkspace refuses a token that does not own the task whose worktree

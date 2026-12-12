@@ -524,6 +524,15 @@ func (c *ctxt) showCurrent(ctx context.Context, full bool) error {
 		raw = workspace.LoadToken(ctx, c.env.Cwd)
 	}
 	if strings.TrimSpace(raw) == "" {
+		// The same ambient discovery every other claim-taking command uses,
+		// so a spawned worker session in its claim's own workspace shows the
+		// claim instead of being told there is none.
+		var err error
+		if raw, err = c.directoryToken(ctx); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(raw) == "" {
 		return usage("a task ID is required outside an active claim")
 	}
 	tok, err := execution.ParseToken(raw)

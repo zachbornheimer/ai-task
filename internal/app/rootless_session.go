@@ -57,14 +57,25 @@ func (e *Engine) liveSessions(ctx context.Context) []workspace.StoredSession {
 	return out
 }
 
-// AmbientToken returns the token of the one live rootless claim made from
-// this engine's directory, or "" when there is none. Several claims from
-// one directory are ambiguous: the caller must pass the token.
+// AmbientToken returns the token of the one live claim made from this
+// engine's directory, else of the one live claim whose attempt workspace is
+// this directory, else "".
+//
+// The second case is the spawned worker: a host claims the objective and
+// hands the worker the workspace that attempt owns, but a worktree atask did
+// not create holds no stored token, so standing in that workspace is the
+// worker's only claim identity. It grants exactly the authority the worktree
+// token already grants — a process in the attempt's own workspace may act on
+// the attempt — and nothing outside that directory is ever selected.
+// Several candidates are ambiguous: the caller must pass the token.
 func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 	if e.cwd == "" {
 		return "", nil
 	}
 	found := e.liveSessions(ctx)
+	if len(found) == 0 {
+		found = e.workspaceSessions(ctx)
+	}
 	switch len(found) {
 	case 0:
 		return "", nil
@@ -77,6 +88,42 @@ func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 	}
 	sort.Strings(ids)
 	return "", fault.New(fault.CodeInvalidInput, "several claims were made from this directory; pass the token (tasks: %s)", strings.Join(ids, ", "))
+}
+
+// workspaceSessions lists the stored sessions whose live claim's attempt
+// workspace is this engine's directory, whatever directory the claim itself
+// was made from. Canonical paths keep a symlinked or trailing-slash spelling
+// of the same directory from missing the attempt.
+func (e *Engine) workspaceSessions(ctx context.Context) []workspace.StoredSession {
+	stored, err := e.sessions().AllChecked()
+	if err != nil {
+		return nil
+	}
+	here := canonicalDir(e.cwd)
+	var out []workspace.StoredSession
+	for _, v := range stored {
+		tok := execution.Token(v.Token)
+		if !e.live(ctx, tok) {
+			continue
+		}
+		view, err := e.Whoami(ctx, tok)
+		if err != nil || view.Attempt == nil || view.Attempt.Workspace == "" {
+			continue
+		}
+		if canonicalDir(view.Attempt.Workspace) == here {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// canonicalDir resolves dir's symlinks, keeping the caller's path when it
+// does not resolve.
+func canonicalDir(dir string) string {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return filepath.Clean(dir)
 }
 
 // liveClaimFromCwd returns the live claim of id made from this directory.
