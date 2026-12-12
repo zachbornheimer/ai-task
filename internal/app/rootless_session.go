@@ -73,8 +73,13 @@ func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 		return "", nil
 	}
 	found := e.liveSessions(ctx)
+	fromWorkspace := false
 	if len(found) == 0 {
-		found = e.workspaceSessions(ctx)
+		var err error
+		if found, err = e.workspaceSessions(ctx); err != nil {
+			return "", err
+		}
+		fromWorkspace = len(found) > 0
 	}
 	switch len(found) {
 	case 0:
@@ -87,24 +92,34 @@ func (e *Engine) AmbientToken(ctx context.Context) (execution.Token, error) {
 		ids[i] = v.TaskID
 	}
 	sort.Strings(ids)
+	if fromWorkspace {
+		// These claims may have been made from elsewhere and own this
+		// directory as their attempt workspace, so the sentence says what
+		// is true of every candidate: each one owns the directory.
+		return "", fault.New(fault.CodeInvalidInput, "several claims own this directory; pass the token (tasks: %s)", strings.Join(ids, ", "))
+	}
 	return "", fault.New(fault.CodeInvalidInput, "several claims were made from this directory; pass the token (tasks: %s)", strings.Join(ids, ", "))
 }
 
-// workspaceSessions lists the stored sessions this engine's runtime may act
+// workspaceSessions returns the stored sessions this engine's runtime may act
 // on whose live claim's attempt workspace is this engine's directory, whatever
 // directory the claim itself was made from. A worktree claim records its
 // claim directory in the session file and its workspace on the attempt, so a
 // worker the host started in that workspace resolves the claim here. Canonical
 // paths keep a symlinked or trailing-slash spelling of one directory from
-// missing the attempt.
-func (e *Engine) workspaceSessions(ctx context.Context) []workspace.StoredSession {
+// missing the attempt, and the scan stops at two: the caller only has to tell
+// one candidate from several, and each further candidate costs a store read.
+func (e *Engine) workspaceSessions(ctx context.Context) ([]workspace.StoredSession, error) {
 	stored, err := e.sessions().AllChecked()
 	if err != nil {
-		return nil
+		return nil, fault.Wrap(err, fault.CodeNotReady, "read the session store")
 	}
 	here := canonicalDir(e.cwd)
 	var out []workspace.StoredSession
 	for _, v := range stored {
+		if len(out) > 1 {
+			break
+		}
 		if !e.runtime.Allows(v.Runtime) {
 			continue
 		}
@@ -120,7 +135,7 @@ func (e *Engine) workspaceSessions(ctx context.Context) []workspace.StoredSessio
 			out = append(out, v)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // canonicalDir resolves dir's symlinks, keeping the caller's path when it
