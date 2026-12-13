@@ -82,10 +82,27 @@ func (c *ctxt) directoryToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if c.env.Getenv("ATASK_RUNTIME_ROOT") != "" && !c.runtimeBound {
-		return "", fault.New(fault.CodeInvalidSession, "interactive runtime registration is missing or stale; ambient claim discovery refused")
+		return "", staleRegistrationError(e.OrphanedRuntimeClaims(ctx))
 	}
 	tok, err := e.AmbientToken(ctx)
 	return string(tok), err
+}
+
+// staleRegistrationError is the refusal for a caller whose host registration
+// lapsed. It names the command that restores a token: re-claiming the task
+// from this directory prints one (the claim is only taken over once its lease
+// has lapsed, and the host stops renewing it with the registration).
+func staleRegistrationError(orphaned []string) error {
+	const base = "interactive runtime registration is missing or stale; ambient claim discovery refused"
+	const then = "then pass the printed token: `atask log ... TOKEN`, or ATASK_SESSION=TOKEN"
+	if len(orphaned) == 0 {
+		return fault.New(fault.CodeInvalidSession, "%s; run `atask claim <task-id>` to get a token, %s", base, then)
+	}
+	cmds := make([]string, len(orphaned))
+	for i, id := range orphaned {
+		cmds[i] = "`atask claim " + id + "`"
+	}
+	return fault.New(fault.CodeInvalidSession, "%s; run %s to re-claim it (if it still reports the claim held, retry once its lease lapses), %s", base, strings.Join(cmds, " or "), then)
 }
 
 // guardWorkspace refuses a token that does not own the task whose worktree

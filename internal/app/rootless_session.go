@@ -173,6 +173,29 @@ func (e *Engine) liveClaimFromCwd(ctx context.Context, id task.ID) (Session, boo
 	return s, true
 }
 
+// OrphanedRuntimeClaims lists the tasks claimed from this directory by an
+// interactive runtime this engine is not bound to: the claims a caller whose
+// runtime registration lapsed can no longer reach by ambient discovery. It
+// grants nothing; it only names what `atask claim <id>` can take back, so
+// finished and archived tasks are left out.
+func (e *Engine) OrphanedRuntimeClaims(ctx context.Context) []string {
+	var ids []string
+	for _, v := range e.sessions().ForCwd(e.cwd) {
+		if v.Runtime == nil || e.runtime.Allows(v.Runtime) {
+			continue
+		}
+		// Session files outlive a finished claim, and `atask claim` cannot
+		// take back a completed or archived task: name only recoverable ones.
+		view, err := e.Whoami(ctx, execution.Token(v.Token))
+		if err != nil || view.Status == task.StatusComplete || view.Status == task.StatusArchived {
+			continue
+		}
+		ids = append(ids, v.TaskID)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 // storeRootlessToken records the token of a rootless claim under the state
 // directory, replacing any earlier claim's file for the same task (takeover).
 func (e *Engine) storeRootlessToken(s Session) error {
