@@ -8,6 +8,8 @@ Source owner: `zachbornheimer/dev-profile`, `apps/omp/extensions/atask-lease/ind
 
 Lookup precedence is positional/stdin token, `ATASK_SESSION`, private task-worktree token, then runtime-scoped ambient discovery. If `ATASK_RUNTIME_ROOT` is declared but registration is missing/stale, ambient discovery fails closed. A validated runtime never adopts a legacy unbound claim. With no declared runtime, existing unambiguous legacy directory discovery and ambiguity refusal remain unchanged. Malformed or unsafe present registration fails closed at engine opening.
 
+The refusal is `INVALID_SESSION` and names the recovery: `atask claim <task-id>` for each live claim made from this directory by a runtime this process is not bound to (or `atask claim <task-id>` generally when none is found), then pass the printed token or set `ATASK_SESSION`. It never selects the claim for the caller.
+
 The OS account is the trust boundary: private files and process ancestry prevent accidental cross-session selection and unrelated processes, not malicious code with equivalent same-UID file/process access.
 
 A host creates one private directory per process and exposes its absolute path as `ATASK_RUNTIME_ROOT` before spawning native shells. Each active session has `<sha256(PI_SESSION_ID)>.json` in that directory:
