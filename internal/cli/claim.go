@@ -82,7 +82,7 @@ func (c *ctxt) directoryToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if c.env.Getenv("ATASK_RUNTIME_ROOT") != "" && !c.runtimeBound {
-		return "", staleRegistrationError(e.OrphanedRuntimeClaims())
+		return "", staleRegistrationError(e.OrphanedRuntimeClaims(ctx))
 	}
 	tok, err := e.AmbientToken(ctx)
 	return string(tok), err
