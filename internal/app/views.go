@@ -361,7 +361,7 @@ func (e *Engine) buildViewDepth(b *board, r sqlite.Record, p project.Project, no
 		case facts.Exhausted:
 			v.AttentionReason = fmt.Sprintf("attempts exhausted (%d failures); `atask update --reset-attempts` after fixing the cause", r.Failures)
 		case facts.WorkspaceBlocked:
-			v.AttentionReason = "workspace unusable: " + r.WorkspaceError + "; fix the worktree and `atask claim " + string(t.ID) + "`, or `atask update --reset-attempts`"
+			v.AttentionReason = attentionReason(t.ID, r.WorkspaceError)
 		}
 	}
 	if !r.NextEligibleAt.IsZero() && r.NextEligibleAt.After(now) {

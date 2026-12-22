@@ -145,6 +145,9 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 			return s, nil
 		}
 	}
+	if err := e.preflightClaim(ctx, req); err != nil {
+		return Session{}, err
+	}
 	now := e.now()
 	token := execution.NewToken()
 	var sess Session
@@ -445,7 +448,7 @@ func notClaimable(r sqlite.Record, proj project.Project, now time.Time, retryWor
 		if facts.Exhausted {
 			return fault.New(fault.CodeStalled, "%s exhausted its attempts (%d failures); a planner must `atask update %s --reset-attempts`", id, r.Failures, id)
 		}
-		return fault.New(fault.CodeStalled, "%s: workspace unusable (%s); fix the worktree and `atask claim %s`, or `atask update %s --reset-attempts`", id, r.WorkspaceError, id, id)
+		return fault.New(fault.CodeStalled, "%s: %s", id, attentionReason(id, r.WorkspaceError))
 	case task.StatusCooldown:
 		return fault.New(fault.CodeNotReady, "%s is in retry cooldown until %s", id, r.NextEligibleAt.Format(time.RFC3339))
 	}
