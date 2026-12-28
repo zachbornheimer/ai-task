@@ -373,7 +373,7 @@ func (c *ctxt) namedProjectIDs(ctx context.Context, names []string) ([]project.I
 	}
 	ids := make([]project.ID, 0, len(names))
 	for _, n := range names {
-		p, err := e.ResolveProject(ctx, n, "")
+		p, err := e.ResolveProject(ctx, n, c.env.Cwd)
 		if err != nil {
 			return nil, err
 		}
@@ -599,7 +599,7 @@ func runList(ctx context.Context, c *ctxt, args []string) error {
 	}
 	var pid project.ID
 	if strings.TrimSpace(c.g.project) != "" {
-		p, err := e.ResolveProject(ctx, c.g.project, "")
+		p, err := e.ResolveProject(ctx, c.g.project, c.env.Cwd)
 		if err != nil {
 			return err
 		}

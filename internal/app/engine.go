@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -422,12 +423,19 @@ func (e *Engine) UpdateProject(ctx context.Context, p project.Project) error {
 // ResolveProject finds the project for a command. Precedence:
 //  1. selector: a project ID or unique name (from --project / ATASK_PROJECT).
 //     A name matches when project.NameKey is equal ("ai-tooling" is "AI Tooling").
+//     An unregistered name registers the repository it names: the one holding
+//     dir when its directory name matches, else the only repository of that
+//     name beside a registered project root. Any other name is rejected.
 //  2. the Git repository containing dir, by registered main-worktree root;
 //  3. the longest registered root that contains dir;
-//  4. the general project, created on first use. The selector "general"
+//  4. the unregistered repository containing dir, registered under its
+//     directory name unless it has no commit or another project already has
+//     that name;
+//  5. the general project, created on first use. The selector "general"
 //     names it directly.
 func (e *Engine) ResolveProject(ctx context.Context, selector, dir string) (project.Project, error) {
 	var out project.Project
+	var register string // repository root to register once the read is over
 	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
 		if selector == project.GeneralName {
 			return errUseGeneral
@@ -448,11 +456,14 @@ func (e *Engine) ResolveProject(ctx context.Context, selector, dir string) (proj
 			if err != nil {
 				return err
 			}
-			if !ok {
+			if ok {
+				out = p
+				return nil
+			}
+			if register, err = repositoryNamed(tx, selector, dir); err == nil && register == "" {
 				return unknownProject(tx, selector)
 			}
-			out = p
-			return nil
+			return err
 		}
 		if dir == "" {
 			return errUseGeneral
@@ -486,12 +497,96 @@ func (e *Engine) ResolveProject(ctx context.Context, selector, dir string) (proj
 			out = p
 			return err
 		}
-		return errUseGeneral
+		if root == "" || !autoRegistrable(root) {
+			return errUseGeneral
+		}
+		// A second project with the same name would make that name
+		// ambiguous for --project.
+		ps, err := tx.ListProjects()
+		if err != nil {
+			return err
+		}
+		key := project.NameKey(filepath.Base(root))
+		for i := range ps {
+			if key != "" && project.NameKey(ps[i].Name) == key {
+				return errUseGeneral
+			}
+		}
+		register = root
+		return nil
 	})
 	if errors.Is(err, errUseGeneral) {
 		return e.EnsureGeneral(ctx)
 	}
-	return out, err
+	if err != nil || register == "" {
+		return out, err
+	}
+	// InitProject gives a commitless repository a root commit: only a caller
+	// who named the repository asked for that.
+	if selector == "" && !workspace.HasCommit(ctx, register) {
+		return e.EnsureGeneral(ctx)
+	}
+	return e.InitProject(ctx, "", register)
+}
+
+// autoRegistrable reports whether root may be registered without being asked
+// to: a main worktree (.git is a directory, so never a submodule, a stale
+// linked worktree or the parent of a bare repository) that is neither the home
+// directory nor an ancestor of it, and whose name is not the reserved one.
+func autoRegistrable(root string) bool {
+	fi, err := os.Lstat(filepath.Join(root, ".git"))
+	return err == nil && fi.IsDir() &&
+		project.NameKey(filepath.Base(root)) != project.GeneralName &&
+		refuseHomeOrAncestor(root, root) == nil
+}
+
+// repositoryNamed returns the root of the repository an unregistered project
+// name selects, or "" when it selects none. See ResolveProject, rule 1.
+func repositoryNamed(tx *sqlite.Tx, name, dir string) (string, error) {
+	key := project.NameKey(name)
+	if key == "" {
+		return "", nil
+	}
+	if dir != "" {
+		// A directory that cannot be resolved (a removed worktree) holds no
+		// repository; the registered roots are still searched.
+		if root, err := project.LocateRoot(dir); err == nil && project.NameKey(filepath.Base(root)) == key && autoRegistrable(root) {
+			return root, nil
+		}
+	}
+	roots, err := tx.ProjectRoots()
+	if err != nil {
+		return "", err
+	}
+	var found []string
+	searched := map[string]bool{}
+	for r := range roots {
+		parent := filepath.Dir(r)
+		if searched[parent] {
+			continue
+		}
+		searched[parent] = true
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			continue // the registered root's parent is gone or unreadable
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() || project.NameKey(ent.Name()) != key {
+				continue
+			}
+			if root := filepath.Join(parent, ent.Name()); autoRegistrable(root) {
+				found = append(found, root)
+			}
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", nil
+	case 1:
+		return found[0], nil
+	}
+	slices.Sort(found)
+	return "", fault.New(fault.CodeInvalidInput, "project name %q matches several unregistered repositories: %s; register one with atask init --path DIR", name, strings.Join(found, ", "))
 }
 
 // errUseGeneral is an in-process signal from the read lookup to create
@@ -518,7 +613,7 @@ func unknownProject(tx *sqlite.Tx, selector string) error {
 	if len(names) == 0 {
 		return fault.New(fault.CodeInvalidInput, "unknown project %q; no projects are registered yet (atask init or atask project add NAME)", selector)
 	}
-	return fault.New(fault.CodeInvalidInput, "unknown project %q; registered projects: %s", selector, strings.Join(names, ", "))
+	return fault.New(fault.CodeInvalidInput, "unknown project %q; registered projects: %s (to add it: atask init --path DIR for a repository, or atask project add NAME without one)", selector, strings.Join(names, ", "))
 }
 
 // manager returns the Git workspace manager for a project.
