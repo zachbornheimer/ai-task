@@ -1,91 +1,72 @@
 package app
 
 import (
-	"sort"
+	"slices"
+	"time"
 
 	"github.com/zachbornheimer/ai-task/internal/project"
 	"github.com/zachbornheimer/ai-task/internal/sqlite"
 	"github.com/zachbornheimer/ai-task/internal/task"
 )
 
-const (
-	// DefaultHistoryLimit is how many completed or archived tasks a listing
-	// returns when the query sets no Limit: the history only grows, and an
-	// unbounded page of it is minutes on a remote board.
-	DefaultHistoryLimit = 200
-	// NoLimit as ListQuery.Limit lifts the bound.
-	NoLimit = -1
-)
+// DefaultListLimit is how many tasks, and how many groups, `atask list`
+// shows unless the caller asks for more: the listing is an index for
+// finding an objective, not a dump of the board.
+const DefaultListLimit = 50
 
-// listed is a record that passed a listing's filter, with the project its
-// view is built against and its derived status.
+// listed is a row that passed a listing's filter: a task, whose view is
+// built after the bound against proj, or a group, with its view.
 type listed struct {
 	rec    *sqlite.Record
 	proj   project.Project
 	status task.Status
+	group  *GroupView
 }
 
-// historyLimit is the bound a query applies, and Limit 0 means the default.
-// Every filter that can return finished work is bounded; ready, blocked,
-// draft and open list only unfinished work, which is never paged.
-func historyLimit(f Filter, limit int) int {
-	switch f {
-	case FilterComplete, FilterArchived, FilterAll:
-	default:
-		return NoLimit
+func (r listed) finished() bool {
+	if r.group != nil {
+		return r.group.Complete || r.rec.Task.Archived()
 	}
+	return r.status == task.StatusComplete || r.status == task.StatusArchived
+}
+
+// stamp is when a row was archived, completed or else created.
+func (r listed) stamp() time.Time {
 	switch {
-	case limit == 0:
-		return DefaultHistoryLimit
-	case limit < 0:
-		return NoLimit
+	case r.rec.Task.ArchivedAt != nil:
+		return *r.rec.Task.ArchivedAt
+	case r.rec.CompletedAt != nil:
+		return *r.rec.CompletedAt
 	}
-	return limit
+	return r.rec.Task.CreatedAt
 }
 
-// isHistory reports whether a row counts toward the bound under f: every
-// row of the complete and archived filters, and only the completed rows of
-// the default listing, so open work is never hidden by it.
-func isHistory(r listed, f Filter) bool {
-	return f != FilterAll || r.status == task.StatusComplete
-}
-
-// newestHistory keeps the limit most recently completed (or archived) of
-// the history rows, plus every other row, in their original order, and
-// reports how many history rows it left out. A limit of NoLimit, or one the
-// history does not exceed, keeps everything.
-func newestHistory(rows []listed, f Filter, limit int) (kept []listed, omitted int) {
-	if limit == NoLimit {
+// bound keeps the limit rows most worth listing (unfinished work before
+// finished, newest first within each) in their original order, and reports
+// how many it left out. A limit of 0 keeps everything.
+func bound(rows []listed, limit int) (kept []listed, omitted int) {
+	if limit <= 0 || len(rows) <= limit {
 		return rows, 0
 	}
-	var history []int
-	for i := range rows {
-		if isHistory(rows[i], f) {
-			history = append(history, i)
+	order := make([]int, len(rows))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		x, y := rows[a], rows[b]
+		if xf, yf := x.finished(), y.finished(); xf != yf {
+			if xf {
+				return 1
+			}
+			return -1
 		}
+		return y.stamp().Compare(x.stamp())
+	})
+	order = order[:limit]
+	slices.Sort(order)
+	kept = make([]listed, limit)
+	for i, j := range order {
+		kept[i] = rows[j]
 	}
-	if len(history) <= limit {
-		return rows, 0
-	}
-	stamp := func(r listed) int64 {
-		if f == FilterArchived && r.rec.Task.ArchivedAt != nil {
-			return r.rec.Task.ArchivedAt.UnixMilli()
-		}
-		if r.rec.CompletedAt != nil {
-			return r.rec.CompletedAt.UnixMilli()
-		}
-		return 0
-	}
-	sort.SliceStable(history, func(a, b int) bool { return stamp(rows[history[a]]) > stamp(rows[history[b]]) })
-	dropped := make(map[int]bool, len(history)-limit)
-	for _, i := range history[limit:] {
-		dropped[i] = true
-	}
-	kept = make([]listed, 0, len(rows)-len(dropped))
-	for i := range rows {
-		if !dropped[i] {
-			kept = append(kept, rows[i])
-		}
-	}
-	return kept, len(dropped)
+	return kept, len(rows) - limit
 }
