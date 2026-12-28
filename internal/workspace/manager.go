@@ -483,7 +483,7 @@ func (m Manager) DefaultBranch(ctx context.Context) string {
 // it created the repository.
 func InitRepo(ctx context.Context, dir string) (bool, error) {
 	if IsGitRepo(dir) {
-		if _, err := git(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		if HasCommit(ctx, dir) {
 			return false, nil
 		}
 		// Repository without commits: give it a root so branches can start.
@@ -501,6 +501,12 @@ func InitRepo(ctx context.Context, dir string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// HasCommit reports whether HEAD in dir names a commit.
+func HasCommit(ctx context.Context, dir string) bool {
+	_, err := git(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD")
+	return err == nil
 }
 
 // rootCommit records the empty root commit a new project starts from, as

@@ -432,7 +432,14 @@ const (
   target tip; otherwise the group fails `CHECK_FAILED` naming the child.
   Parents own no integration branch.
 - Projects: `general` exists by default and holds tasks filed outside a
-  registered repo. `init` registers a repo (it refuses the home directory and its ancestors). `project` sets target branch and
+  registered repo. A command run inside an unregistered Git repository registers
+  its main worktree under the directory name; it stays in `general` when another
+  project already has that name, when the repository is the home directory or an
+  ancestor, or when it is not a main worktree or has no commit. `--project NAME` with an
+  unregistered NAME registers the repository of that name (the current one, or
+  the only one beside a registered project root) and otherwise stays
+  `INVALID_INPUT`, so a typo never files work elsewhere.
+  `init` registers a repo (it refuses the home directory and its ancestors). `project` sets target branch and
   attempt budget only; a project holds no checks. Agents do not run it.
   `project add NAME` creates a project with no repository, stored like
   `general` (no root, no target branch, so `project --target-branch` on it is
