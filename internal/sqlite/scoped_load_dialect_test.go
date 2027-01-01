@@ -112,3 +112,124 @@ func TestScopedLoadStatusQueryRunsOnPostgres(t *testing.T) {
 		})
 	}
 }
+
+// scopedLoadCheckStatuses compares every narrow status row with the status
+// derived from the full record, which parses the stored policy in Go: the
+// SQL policy flags must agree with verification.Policy on every row.
+func scopedLoadCheckStatuses(t *testing.T, s *Store, pid string, now time.Time) map[task.ID]task.Status {
+	t.Helper()
+	got := map[task.ID]task.Status{}
+	must.OK(t, s.Read(context.Background(), func(tx *Tx) error {
+		statuses, err := tx.ListStatusRecords(project.ID(pid), ScopeLive, now, project.DefaultMaxAttempts)
+		if err != nil {
+			return err
+		}
+		full, err := tx.ListRecords(project.ID(pid), ScopeAll, now, project.DefaultMaxAttempts)
+		if err != nil {
+			return err
+		}
+		want := map[task.ID]task.Status{}
+		for i := range full {
+			want[full[i].Task.ID] = full[i].Status(now, project.DefaultMaxAttempts)
+		}
+		for i := range statuses {
+			sr := statuses[i]
+			id := sr.Task.ID
+			st := sr.Record().Status(now, project.DefaultMaxAttempts)
+			if want[id] != st {
+				t.Errorf("%s: narrow status %s, Go-derived status %s", id, st, want[id])
+			}
+			got[id] = st
+		}
+		if len(got) != len(want) {
+			t.Errorf("narrow status returned %d rows, full records %d", len(got), len(want))
+		}
+		return nil
+	}))
+	return got
+}
+
+// TestScopedLoadBlankPolicyMatchesGo: the schema's default policy is the
+// empty string, which verification.Parse reads as no policy at all. SQL
+// policy functions must not see ” as malformed JSON on either engine; the
+// narrow status agrees with Go, and blank-policy groups are not claimable
+// candidates.
+func TestScopedLoadBlankPolicyMatchesGo(t *testing.T) {
+	for name, s := range scopedLoadStores(t) {
+		t.Run(name, func(t *testing.T) {
+			now := scopedLoadClock()
+			scopedLoadProject(t, s, "proj-blank", project.DefaultMaxAttempts, now)
+			scopedLoadTask(t, s, "at-blank-task", "proj-blank", "task", "", 0, now)
+			scopedLoadTask(t, s, "at-blank-group", "proj-blank", "group", "", 0, now)
+			scopedLoadTask(t, s, "at-blank-ready", "proj-blank", "task", scopedLoadRequiredPolicy, 0, now)
+			got := scopedLoadCheckStatuses(t, s, "proj-blank", now)
+			if got["at-blank-task"] != task.StatusDraft {
+				t.Errorf("blank-policy task status = %s, want draft", got["at-blank-task"])
+			}
+			if got["at-blank-group"] != task.StatusGroup {
+				t.Errorf("blank-policy group status = %s, want group", got["at-blank-group"])
+			}
+			if got["at-blank-ready"] != task.StatusReady {
+				t.Errorf("ready task status = %s, want ready", got["at-blank-ready"])
+			}
+			must.OK(t, s.Read(context.Background(), func(tx *Tx) error {
+				groups, err := tx.GroupCandidates("proj-blank")
+				if err != nil {
+					return err
+				}
+				if len(groups) != 0 {
+					t.Errorf("blank-policy group listed as a verification candidate: %v", groups)
+				}
+				cands, err := tx.ListRecords("proj-blank", ScopeClaimable, now, project.DefaultMaxAttempts)
+				if err != nil {
+					return err
+				}
+				if len(cands) != 1 || cands[0].Task.ID != "at-blank-ready" {
+					t.Errorf("claimable = %v, want only at-blank-ready", cands)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+// TestScopedLoadRequiredFieldAndNullProofMatchesGo: CheckSpec treats an
+// absent required field as required (only an explicit false is optional),
+// and a JSON null proof is a nil pointer, the same as an absent proof key.
+// The SQL policy predicates must agree with verification.Policy for those
+// legacy shapes on both engines.
+func TestScopedLoadRequiredFieldAndNullProofMatchesGo(t *testing.T) {
+	for name, s := range scopedLoadStores(t) {
+		t.Run(name, func(t *testing.T) {
+			now := scopedLoadClock()
+			scopedLoadProject(t, s, "proj-legacy", project.DefaultMaxAttempts, now)
+			scopedLoadTask(t, s, "at-absent-required", "proj-legacy", "task", `{"task_checks":[{"id":"u","command":["true"]}]}`, 0, now)
+			scopedLoadTask(t, s, "at-optional", "proj-legacy", "task", `{"task_checks":[{"id":"u","command":["true"],"required":false}]}`, 0, now)
+			scopedLoadTask(t, s, "at-null-proof", "proj-legacy", "task", `{"task_checks":[{"id":"u","command":["true"],"required":true}],"proof":null}`, 0, now)
+			got := scopedLoadCheckStatuses(t, s, "proj-legacy", now)
+			if got["at-absent-required"] != task.StatusReady {
+				t.Errorf("absent required field status = %s, want ready", got["at-absent-required"])
+			}
+			if got["at-optional"] != task.StatusDraft {
+				t.Errorf("explicitly optional check status = %s, want draft", got["at-optional"])
+			}
+			if got["at-null-proof"] != task.StatusReady {
+				t.Errorf("null proof status = %s, want ready", got["at-null-proof"])
+			}
+			must.OK(t, s.Read(context.Background(), func(tx *Tx) error {
+				cands, err := tx.ListRecords("proj-legacy", ScopeClaimable, now, project.DefaultMaxAttempts)
+				if err != nil {
+					return err
+				}
+				in := map[task.ID]bool{}
+				for i := range cands {
+					in[cands[i].Task.ID] = true
+				}
+				if !in["at-absent-required"] || !in["at-null-proof"] || in["at-optional"] {
+					t.Errorf("claimable = %v; want absent-required and null-proof, not explicitly optional", in)
+				}
+				return nil
+			}))
+		})
+	}
+}

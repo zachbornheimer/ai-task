@@ -59,18 +59,25 @@ const (
 	// projectsExpr joins a task's ordered project ids with unit separators.
 	projectsExpr   = `(SELECT group_concat(project_id, char(31)) FROM (SELECT project_id FROM task_projects WHERE task_id = t.id ORDER BY position))`
 	pgProjectsExpr = `(SELECT string_agg(project_id, chr(31)) FROM (SELECT project_id FROM task_projects WHERE task_id = t.id ORDER BY position) p)`
-	// requiredTaskCheckExpr matches a policy carrying at least one required
-	// task check. The stored policy is canonical JSON in a TEXT column on
-	// both engines.
-	requiredTaskCheckExpr   = `EXISTS (SELECT 1 FROM json_each(t.policy_json, '$.task_checks') WHERE json_extract(value, '$.required') = 1)`
-	pgRequiredTaskCheckExpr = `EXISTS (SELECT 1 FROM jsonb_array_elements(t.policy_json::jsonb -> 'task_checks') WHERE value ->> 'required' IN ('true', '1'))`
+	// blankPolicyExpr treats the schema's '' default as no policy at all:
+	// verification.Parse reads the empty string as an empty Policy, while
+	// both engines' JSON functions reject it as malformed.
+	blankPolicyExpr = `NULLIF(t.policy_json, '')`
+	// requiredTaskCheckExpr matches a policy whose task_checks list holds at
+	// least one required check. A check with no required field is required,
+	// as CheckSpec.UnmarshalJSON reads it; only an explicit false is
+	// optional. A missing, null, or non-array task_checks has none. The
+	// CASE guard keeps json_each / jsonb_array_elements away from a NULL,
+	// blank, or non-array value.
+	requiredTaskCheckExpr   = `CASE WHEN json_type(` + blankPolicyExpr + `, '$.task_checks') = 'array' THEN EXISTS (SELECT 1 FROM json_each(` + blankPolicyExpr + `, '$.task_checks') WHERE COALESCE(json_extract(value, '$.required'), 1) <> 0) ELSE 0 END`
+	pgRequiredTaskCheckExpr = `CASE WHEN jsonb_typeof(` + blankPolicyExpr + `::jsonb -> 'task_checks') = 'array' THEN EXISTS (SELECT 1 FROM jsonb_array_elements(` + blankPolicyExpr + `::jsonb -> 'task_checks') WHERE COALESCE(value ->> 'required', 'true') NOT IN ('false', '0')) ELSE false END`
 	// proofWithoutRegressionExpr matches a policy that declared a proof spec
-	// without its regression proof. SQLite reports a JSON path's type as NULL
-	// when the path is absent; PostgreSQL answers key presence with
-	// jsonb_exists because its ? operator would be rewritten into a bind
-	// parameter.
-	proofWithoutRegressionExpr   = `(json_type(t.policy_json, '$.proof') IS NOT NULL AND json_type(t.policy_json, '$.regression_proof') IS NULL)`
-	pgProofWithoutRegressionExpr = `(jsonb_exists(t.policy_json::jsonb, 'proof') AND NOT jsonb_exists(t.policy_json::jsonb, 'regression_proof'))`
+	// without its regression proof. Go reads a JSON null into a nil pointer,
+	// the same as an absent key, so both absence and null count as no proof.
+	// PostgreSQL's key-existence operator is jsonb_exists, not ?: the
+	// placeholder rewriter would turn ? into a bind parameter.
+	proofWithoutRegressionExpr   = `CASE WHEN ` + blankPolicyExpr + ` IS NULL THEN 0 ELSE (COALESCE(json_type(` + blankPolicyExpr + `, '$.proof'), 'null') <> 'null' AND COALESCE(json_type(` + blankPolicyExpr + `, '$.regression_proof'), 'null') = 'null') END`
+	pgProofWithoutRegressionExpr = `CASE WHEN ` + blankPolicyExpr + ` IS NULL THEN false ELSE (COALESCE(jsonb_typeof(` + blankPolicyExpr + `::jsonb -> 'proof'), 'null') <> 'null' AND COALESCE(jsonb_typeof(` + blankPolicyExpr + `::jsonb -> 'regression_proof'), 'null') = 'null') END`
 	// draftPolicyExpr computes verification.Policy.IsDraft() for a task, so a
 	// listing or summary can derive draft status without transferring the
 	// policy text.
