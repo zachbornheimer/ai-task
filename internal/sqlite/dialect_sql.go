@@ -123,12 +123,15 @@ func (t *Tx) taskChecksRequired() string {
 }
 
 // statusSelect returns the narrow status query for this transaction's
-// engine: statusSelectTemplate with the policy facts computed in SQL.
+// engine: statusSelectTemplate with the policy facts computed in SQL. Both
+// facts cross the wire as 0/1 integers: PostgreSQL's EXISTS yields a
+// boolean, which the Go scan of a status row reads as an integer.
 func (t *Tx) statusSelect() string {
 	hasRequired, draft := requiredTaskCheckExpr, draftPolicyExpr
 	if t.d.isPostgres() {
 		hasRequired, draft = pgRequiredTaskCheckExpr, pgDraftPolicyExpr
 	}
+	hasRequired = `CASE WHEN ` + hasRequired + ` THEN 1 ELSE 0 END`
 	return strings.NewReplacer("{HAS_REQUIRED}", hasRequired, "{DRAFT}", draft).Replace(statusSelectTemplate)
 }
 
