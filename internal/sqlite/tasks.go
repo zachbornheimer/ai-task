@@ -447,12 +447,24 @@ const (
 	// live lease, no submission pending or passed, no cooldown, and
 	// failures below the limit. Candidates for Claim.
 	ScopeClaimable
+	// ScopeComplete: live completed tasks (kind task).
+	ScopeComplete
+	// ScopeArchived: archived tasks (kind task).
+	ScopeArchived
+	// ScopeBlocked: open tasks with at least one unmet prerequisite. A
+	// pre-filter: the domain still derives the final status.
+	ScopeBlocked
 )
 
 // ListRecords returns the tasks of a project in creation order.
 func (t *Tx) ListRecords(pid project.ID, scope ListScope, now time.Time, maxAttempts int) ([]Record, error) {
 	where, args := t.scopeWhere(pid, scope, now, maxAttempts, true)
-	rows, err := t.tx.QueryContext(t.ctx, t.recordSelect()+where+` ORDER BY t.created_at, t.id`, args...)
+	return t.queryRecords(t.recordSelect()+where+` ORDER BY t.created_at, t.id`, args...)
+}
+
+// queryRecords scans full task records from one recordSelect query.
+func (t *Tx) queryRecords(q string, args ...any) ([]Record, error) {
+	rows, err := t.tx.QueryContext(t.ctx, q, args...)
 	if err != nil {
 		return nil, wrapInternal(err, "list tasks")
 	}
@@ -468,24 +480,41 @@ func (t *Tx) ListRecords(pid project.ID, scope ListScope, now time.Time, maxAtte
 	return out, rows.Err()
 }
 
-// scopeWhere filters by project: a member project sees every task naming
-// it; otherwise only tasks whose home it is (claiming works on homes).
+// projectCond filters a task alias to a project: a member project sees
+// every task naming it; otherwise only tasks whose home it is (claiming
+// works on homes).
+func projectCond(alias string, pid project.ID, anyMember bool) (string, []any) {
+	switch {
+	case pid == "":
+		return "", nil
+	case anyMember:
+		return `EXISTS (SELECT 1 FROM task_projects tp WHERE tp.task_id = ` + alias + `.id AND tp.project_id = ?)`, []any{pid}
+	default:
+		return alias + `.project_id = ?`, []any{pid}
+	}
+}
+
+// scopeWhere filters by project and state for the listing scopes.
 func (t *Tx) scopeWhere(pid project.ID, scope ListScope, now time.Time, maxAttempts int, anyMember bool) (string, []any) {
 	where := ` WHERE 1=1`
 	var args []any
-	switch {
-	case pid != "" && anyMember:
-		where = ` WHERE EXISTS (SELECT 1 FROM task_projects tp WHERE tp.task_id = t.id AND tp.project_id = ?)`
-		args = []any{pid}
-	case pid != "":
-		where = ` WHERE t.project_id = ?`
-		args = []any{pid}
+	if cond, a := projectCond("t", pid, anyMember); cond != "" {
+		where += ` AND ` + cond
+		args = append(args, a...)
 	}
 	switch scope {
 	case ScopeLive:
 		where += ` AND t.archived_at IS NULL`
 	case ScopeOpen:
 		where += ` AND t.archived_at IS NULL AND t.completed_at IS NULL`
+	case ScopeComplete:
+		where += ` AND t.archived_at IS NULL AND t.completed_at IS NOT NULL AND t.kind = 'task'`
+	case ScopeArchived:
+		where += ` AND t.archived_at IS NOT NULL AND t.kind = 'task'`
+	case ScopeBlocked:
+		where += ` AND t.archived_at IS NULL AND t.completed_at IS NULL AND t.kind = 'task'
+			AND EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks r ON r.id = d.requires_id
+			            WHERE d.task_id = t.id AND r.completed_at IS NULL)`
 	case ScopeClaimable:
 		where += t.claimableWhere()
 		args = append(args, ms(now), ms(now), maxAttempts, maxAttempts)
@@ -528,20 +557,15 @@ const descendantIDs = `(WITH RECURSIVE sub(id) AS (
 // Descendants returns every live task and group beneath a group, at any
 // depth, oldest first.
 func (t *Tx) Descendants(id task.ID) ([]Record, error) {
-	rows, err := t.tx.QueryContext(t.ctx, t.recordSelect()+` WHERE t.id IN `+descendantIDs+` ORDER BY t.created_at, t.id`, id)
+	statuses, err := t.queryStatus(t.statusSelect()+` WHERE t.id IN `+descendantIDs+` ORDER BY t.created_at, t.id`, id)
 	if err != nil {
-		return nil, wrapInternal(err, "list descendants")
+		return nil, wrapInternal(err, "scan descendant")
 	}
-	defer discard.CloseReadOnly(rows)
-	var out []Record
-	for rows.Next() {
-		r, err := scanRecord(rows)
-		if err != nil {
-			return nil, wrapInternal(err, "scan descendant")
-		}
-		out = append(out, r)
+	out := make([]Record, len(statuses))
+	for i := range statuses {
+		out[i] = statuses[i].Record()
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // TaskProject returns the owning project and kind of a task without
@@ -646,20 +670,15 @@ func (t *Tx) Children(id task.ID) ([]Record, error) {
 	if kids, ok := t.childrenByParent[id]; ok {
 		return kids, nil
 	}
-	rows, err := t.tx.QueryContext(t.ctx, t.recordSelect()+` WHERE t.parent_id = ? AND t.archived_at IS NULL ORDER BY t.created_at, t.id`, id)
+	statuses, err := t.queryStatus(t.statusSelect()+` WHERE t.parent_id = ? AND t.archived_at IS NULL ORDER BY t.created_at, t.id`, id)
 	if err != nil {
-		return nil, wrapInternal(err, "list children")
+		return nil, wrapInternal(err, "scan child")
 	}
-	defer discard.CloseReadOnly(rows)
-	var out []Record
-	for rows.Next() {
-		r, err := scanRecord(rows)
-		if err != nil {
-			return nil, wrapInternal(err, "scan child")
-		}
-		out = append(out, r)
+	out := make([]Record, len(statuses))
+	for i := range statuses {
+		out[i] = statuses[i].Record()
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // PreloadChildren loads the live children of every given parent in one
@@ -682,11 +701,12 @@ func (t *Tx) PreloadChildren(parents []task.ID) error {
 		return wrapInternal(err, "list children")
 	}
 	for rows.Next() {
-		r, err := scanRecord(rows)
+		s, err := scanStatusRecord(rows)
 		if err != nil {
 			discard.CloseReadOnly(rows)
 			return wrapInternal(err, "scan child")
 		}
+		r := s.Record()
 		t.childrenByParent[r.Task.ParentID] = append(t.childrenByParent[r.Task.ParentID], r)
 	}
 	err = wrapInternal(rows.Err(), "read children")
@@ -694,14 +714,11 @@ func (t *Tx) PreloadChildren(parents []task.ID) error {
 	return err
 }
 
-// childrenForQuery returns the children query for this engine: the record
-// select narrowed to the live children of the listed parents, who travel
-// as one bound JSON array.
+// childrenForQuery returns the children query: the narrow status select
+// narrowed to the live children of the listed parents, who travel as one
+// bound JSON array.
 func (t *Tx) childrenForQuery() string {
-	if t.d.isPostgres() {
-		return t.recordSelect() + ` WHERE t.parent_id IN (SELECT value FROM jsonb_array_elements_text(?::jsonb)) AND t.archived_at IS NULL ORDER BY t.created_at, t.id`
-	}
-	return t.recordSelect() + ` WHERE t.parent_id IN (SELECT value FROM json_each(?)) AND t.archived_at IS NULL ORDER BY t.created_at, t.id`
+	return t.statusSelect() + ` WHERE t.parent_id ` + t.idSet() + ` AND t.archived_at IS NULL ORDER BY t.created_at, t.id`
 }
 
 // ParentChainContains reports whether `ancestor` is `id` or one of its
