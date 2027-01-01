@@ -2,11 +2,15 @@ package app_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/zachbornheimer/ai-task/internal/app"
+	"github.com/zachbornheimer/ai-task/internal/must"
 	"github.com/zachbornheimer/ai-task/internal/plan"
+	"github.com/zachbornheimer/ai-task/internal/project"
 	"github.com/zachbornheimer/ai-task/internal/sqlite/stmtcount"
 	"github.com/zachbornheimer/ai-task/internal/task"
 	"github.com/zachbornheimer/ai-task/internal/verification"
@@ -163,4 +167,100 @@ func TestScopedLoadReadsOnlyNeededRows(t *testing.T) {
 			t.Fatalf("the summary read %d rows for %d tasks; want the status row per task and little else", rows, total)
 		}
 	})
+}
+
+// statementsWhere counts statements whose SQL contains substr.
+func statementsWhere(counter *stmtcount.Counter, substr string) int {
+	n := 0
+	for _, s := range counter.Details() {
+		if strings.Contains(s.Query, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestScopedLoadReadyHonorsHomeMaxAttempts: `list ready` must keep a task
+// whose home project allows more attempts than the listing project or the
+// default limit, board-wide and from a member project. The SQL pre-filter
+// applies each task's home project attempt limit, then the domain derives
+// the final status.
+func TestScopedLoadReadyHonorsHomeMaxAttempts(t *testing.T) {
+	clearRemoteStore(t)
+	f := newFixture(t)
+	home, err := f.e.Project(f.ctx, f.proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home.MaxAttempts = 5
+	if err := f.e.UpdateProject(f.ctx, home); err != nil {
+		t.Fatal(err)
+	}
+	// A member project with the default limit of 3 attempts.
+	memberRepo := filepath.Join(t.TempDir(), "member-repo")
+	must.OK(t, os.MkdirAll(memberRepo, 0o750))
+	f.git(memberRepo, "init", "-q", "-b", "main")
+	f.git(memberRepo, "config", "user.name", "t")
+	f.git(memberRepo, "config", "user.email", "t@t")
+	f.commit(memberRepo, "f.txt", "one")
+	member, err := f.e.InitProject(f.ctx, "memberproj", memberRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := f.apply(plan.AddTask{Key: "tired", Title: "tired", AlsoIn: []project.ID{member.ID}, TaskChecks: []verification.CheckSpec{check("u-tired", "test -d .", true)}})
+	id := res.Created["tired"]
+	// Three failures: claimable under the home project's limit of 5, exhausted
+	// under the member project's limit of 3.
+	f.sql(`UPDATE tasks SET failures = 3 WHERE id = ?`, id)
+	if st := f.status(string(id)); st != task.StatusReady {
+		t.Fatalf("fixture task status = %s, want ready under its home project", st)
+	}
+	listed := func(q app.ListQuery) bool {
+		t.Helper()
+		snap, err := f.e.List(f.ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range snap.Tasks {
+			if snap.Tasks[i].ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !listed(app.ListQuery{Filter: app.FilterReady}) {
+		t.Error("board-wide list ready dropped the task: the SQL pre-filter used the default attempt limit, not its home project's")
+	}
+	if !listed(app.ListQuery{ProjectID: member.ID, Filter: app.FilterReady}) {
+		t.Error("member-project list ready dropped the task: the SQL pre-filter used the member's attempt limit, not its home project's")
+	}
+}
+
+// TestScopedLoadArchivedTasksPreloadLiveParents: an archived task can sit
+// under a live group, which an archived listing does not itself return as a
+// row. Its parent group must be loaded with the listing, not fetched one
+// full-record query per archived row.
+func TestScopedLoadArchivedTasksPreloadLiveParents(t *testing.T) {
+	clearRemoteStore(t)
+	const n = 12
+	f := newFixture(t)
+	f.seedCompletedUnderEpic(n)
+	f.sql(`UPDATE tasks SET archived_at = ? WHERE kind = 'task' AND parent_id <> ''`, f.c.Now().UnixMilli())
+	e, counter := f.openCounting("scoped-archived-parents")
+	counter.Reset()
+	snap, err := e.List(f.ctx, app.ListQuery{Filter: app.FilterArchived, Limit: app.NoLimit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Tasks) != n {
+		t.Fatalf("archived listing returned %d tasks, want %d", len(snap.Tasks), n)
+	}
+	for i := range snap.Tasks {
+		if g := snap.Tasks[i].Group; g == nil || g.Key != "epic" {
+			t.Fatalf("archived task %s lost its live parent group: %+v", snap.Tasks[i].ID, g)
+		}
+	}
+	if full := statementsWhere(counter, "t.constraints_json"); full > 2 {
+		t.Fatalf("archived listing issued %d full-record queries for %d rows; want at most 2 (page and groups), parents preloaded", full, n)
+	}
 }

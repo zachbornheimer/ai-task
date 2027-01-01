@@ -56,6 +56,16 @@ func scopedLoadTask(t *testing.T, s *Store, id, pid, kind, policy string, failur
 	}))
 }
 
+// scopedLoadAddMember adds a second project membership to a task, after its
+// home.
+func scopedLoadAddMember(t *testing.T, s *Store, taskID, pid string) {
+	t.Helper()
+	must.OK(t, s.Write(context.Background(), func(tx *Tx) error {
+		_, err := tx.tx.ExecContext(context.Background(), `INSERT INTO task_projects (task_id, project_id, position) SELECT ?, ?, COALESCE(MAX(position), -1) + 1 FROM task_projects WHERE task_id = ?`, taskID, pid, taskID)
+		return err
+	}))
+}
+
 func scopedLoadClock() time.Time { return time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC) }
 
 const scopedLoadRequiredPolicy = `{"task_checks":[{"id":"u","command":["true"],"required":true}]}`
@@ -113,7 +123,56 @@ func TestScopedLoadStatusQueryRunsOnPostgres(t *testing.T) {
 	}
 }
 
-// scopedLoadCheckStatuses compares every narrow status row with the status
+// TestScopedLoadReadyHonorsHomeAttemptLimit: the claimable pre-filter must
+// apply each task's home project attempt limit, not the listing project's:
+// a board-wide listing, a member-project listing and automatic claim all
+// include a task with 3 failures whose home allows 5 attempts, even when
+// the listing or default limit is 3.
+func TestScopedLoadReadyHonorsHomeAttemptLimit(t *testing.T) {
+	for name, s := range scopedLoadStores(t) {
+		t.Run(name, func(t *testing.T) {
+			now := scopedLoadClock()
+			scopedLoadProject(t, s, "proj-five", 5, now)
+			scopedLoadProject(t, s, "proj-three", 3, now)
+			scopedLoadTask(t, s, "at-five", "proj-five", "task", scopedLoadRequiredPolicy, 3, now)
+			scopedLoadTask(t, s, "at-three", "proj-three", "task", scopedLoadRequiredPolicy, 3, now)
+			scopedLoadAddMember(t, s, "at-five", "proj-three")
+			idsOf := func(rs []Record) map[task.ID]bool {
+				out := map[task.ID]bool{}
+				for i := range rs {
+					out[rs[i].Task.ID] = true
+				}
+				return out
+			}
+			must.OK(t, s.Read(context.Background(), func(tx *Tx) error {
+				board, err := tx.ListRecords("", ScopeClaimable, now, project.DefaultMaxAttempts)
+				if err != nil {
+					return err
+				}
+				if ids := idsOf(board); !ids["at-five"] || ids["at-three"] {
+					t.Errorf("board-wide claimable = %v; want only at-five (home limit 5)", ids)
+				}
+				member, err := tx.ListRecords("proj-three", ScopeClaimable, now, 3)
+				if err != nil {
+					return err
+				}
+				if ids := idsOf(member); !ids["at-five"] || ids["at-three"] {
+					t.Errorf("member-project claimable = %v; want only at-five (home limit 5)", ids)
+				}
+				cand, ok, err := tx.ClaimCandidate("", now, 3)
+				if err != nil {
+					return err
+				}
+				if !ok || cand.Task.ID != "at-five" {
+					t.Errorf("automatic claim candidate = %q, %v; want at-five", cand.Task.ID, ok)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+// scopedLoadCheckStatuses compares
 // derived from the full record, which parses the stored policy in Go: the
 // SQL policy flags must agree with verification.Policy on every row.
 func scopedLoadCheckStatuses(t *testing.T, s *Store, pid string, now time.Time) map[task.ID]task.Status {

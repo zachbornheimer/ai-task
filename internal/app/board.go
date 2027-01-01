@@ -60,10 +60,23 @@ func newBoard(tx *sqlite.Tx, records []sqlite.Record, projects map[project.ID]pr
 
 // preloadTasks loads the relations the shown rows' views read: check
 // history for the rows with an attempt, requirement ids for the blocked
-// rows, and the narrow records of those prerequisites so a blocked view's
-// requires list resolves from memory. Rows that are not shown pay nothing.
+// rows, and the narrow records of those prerequisites and of any shown
+// row's parent group the listing did not itself load (an archived task
+// under a live group, for example) so the view resolves them from memory.
+// Rows that are not shown pay nothing.
 func (b *board) preloadTasks(shown []listed) error {
-	var attempted, blocked []task.ID
+	var attempted, blocked, related []task.ID
+	seen := map[task.ID]bool{}
+	addRelated := func(id task.ID) {
+		if id == "" || seen[id] {
+			return
+		}
+		if _, ok := b.records[id]; ok {
+			return
+		}
+		seen[id] = true
+		related = append(related, id)
+	}
 	for i := range shown {
 		m := &shown[i]
 		if m.rec.Attempt != nil {
@@ -72,6 +85,7 @@ func (b *board) preloadTasks(shown []listed) error {
 		if m.status == task.StatusBlocked {
 			blocked = append(blocked, m.rec.Task.ID)
 		}
+		addRelated(m.rec.Task.ParentID)
 	}
 	changes, err := b.tx.CheckChangesFor(attempted)
 	if err != nil {
@@ -83,18 +97,9 @@ func (b *board) preloadTasks(shown []listed) error {
 		return err
 	}
 	b.reqs = reqs
-	var related []task.ID
-	seen := map[task.ID]bool{}
 	for _, id := range blocked {
 		for _, req := range reqs[id] {
-			if seen[req] {
-				continue
-			}
-			if _, ok := b.records[req]; ok {
-				continue
-			}
-			seen[req] = true
-			related = append(related, req)
+			addRelated(req)
 		}
 	}
 	records, err := b.tx.StatusRecordsByIDs(related)

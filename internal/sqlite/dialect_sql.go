@@ -86,7 +86,11 @@ const (
 )
 
 // claimableWhereTemplate is claimableWhere with placeholders for the two
-// engine-specific JSON fragments.
+// engine-specific JSON fragments. The attempt limit comes from the task's
+// home project, not from the listing or claiming project: a board-wide
+// listing and a global claim pass the default limit, while a task reached
+// through a member project still obeys its home project's limit. The bound
+// parameter is the fallback only when the home project row is absent.
 const claimableWhereTemplate = `
   AND t.archived_at IS NULL AND t.completed_at IS NULL AND t.kind = 'task'
   AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks r ON r.id = d.requires_id
@@ -94,7 +98,8 @@ const claimableWhereTemplate = `
   AND (a.id IS NULL OR a.ended_at IS NOT NULL OR a.lease_expires_at <= ?)
   AND (s.id IS NULL OR vr.status IN ('failed', 'error'))
   AND t.next_eligible_at <= ?
-  AND (? = 0 OR t.failures < ?)
+  AND (COALESCE((SELECT hp.max_attempts FROM projects hp WHERE hp.id = t.project_id), ?) = 0
+       OR t.failures < COALESCE((SELECT hp.max_attempts FROM projects hp WHERE hp.id = t.project_id), ?))
   AND {TASK_CHECKS}
   AND {PROOF}
   AND t.workspace_error = ''`
