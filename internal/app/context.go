@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"sort"
 	"strings"
 	"time"
 
@@ -98,25 +97,18 @@ func (e *Engine) Context(ctx context.Context, pid project.ID, ref string, token 
 		if err := e.inheritContext(tx, r, v.Handoff); err != nil {
 			return err
 		}
-		recs, err := tx.ListRecords(proj.ID, sqlite.ScopeOpen, now, proj.MaxAttempts)
+		recs, err := tx.OpenTaskSiblings(proj.ID, r.Task.ID, SiblingLimit)
 		if err != nil {
 			return err
 		}
 		for i := range recs {
-			o := &recs[i]
-			if o.Task.ID == r.Task.ID || o.Task.Kind == task.KindGroup {
-				continue
-			}
-			sibs = append(sibs, rel(*o, o.Status(now, proj.MaxAttempts)))
+			o := recs[i].Record()
+			sibs = append(sibs, rel(o, o.Status(now, proj.MaxAttempts)))
 		}
 		return nil
 	})
 	if err != nil {
 		return Context{}, err
-	}
-	sort.Slice(sibs, func(i, j int) bool { return sibs[i].ID < sibs[j].ID })
-	if len(sibs) > SiblingLimit {
-		sibs = sibs[:SiblingLimit]
 	}
 	c := Context{Project: proj.ID, Task: &v, TargetBranch: proj.TargetBranch, Regression: regression, Siblings: sibs}
 	if a := v.Attempt; a != nil && (a.EndedAt == nil || a.EndReason == execution.EndExpired) {

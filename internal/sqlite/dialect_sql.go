@@ -32,21 +32,48 @@ LEFT JOIN verification_runs vr ON vr.id = (
     SELECT id FROM verification_runs WHERE submission_id = s.id ORDER BY id DESC LIMIT 1)
 `
 
+// statusSelectTemplate is the narrow read of a task: identity, the policy
+// facts status derivation reads, completion and archive stamps, and the
+// attempt and submission facts. The contract text, outcome and evidence
+// columns of recordSelect stay behind. Placeholders carry the two
+// engine-specific JSON computations.
+const statusSelectTemplate = `
+SELECT t.id, t.project_id, t.kind, t.key, t.parent_id, t.description,
+       t.archived_at, t.completed_at, t.failures, t.next_eligible_at,
+       (SELECT count(*) FROM task_dependencies d JOIN tasks r ON r.id = d.requires_id
+         WHERE d.task_id = t.id AND r.completed_at IS NULL) AS unmet,
+       a.id, a.lease_expires_at, a.ended_at, a.end_reason,
+       s.id, s.attempt_id, vr.id, vr.status,
+       t.last_failure_attempt_id, t.last_error, t.workspace_error,
+       (SELECT revision FROM submissions WHERE id = t.completed_submission_id),
+       t.created_at,
+       {HAS_REQUIRED}, {DRAFT}
+FROM tasks t
+LEFT JOIN execution_attempts a ON a.task_id = t.id AND a.seq = t.current_attempt_seq
+LEFT JOIN submissions s ON s.id = t.latest_submission_id
+LEFT JOIN verification_runs vr ON vr.id = (
+    SELECT id FROM verification_runs WHERE submission_id = s.id ORDER BY id DESC LIMIT 1)
+`
+
 const (
 	// projectsExpr joins a task's ordered project ids with unit separators.
 	projectsExpr   = `(SELECT group_concat(project_id, char(31)) FROM (SELECT project_id FROM task_projects WHERE task_id = t.id ORDER BY position))`
 	pgProjectsExpr = `(SELECT string_agg(project_id, chr(31)) FROM (SELECT project_id FROM task_projects WHERE task_id = t.id ORDER BY position) p)`
-	// claimableTaskChecksExpr is the EXISTS pre-filter of claimable
-	// candidates: at least one required task check. The stored policy is
-	// canonical JSON in a TEXT column on both engines.
-	claimableTaskChecksExpr   = `AND EXISTS (SELECT 1 FROM json_each(t.policy_json, '$.task_checks') WHERE json_extract(value, '$.required') = 1)`
-	pgClaimableTaskChecksExpr = `AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.policy_json::jsonb -> 'task_checks') WHERE value ->> 'required' IN ('true', '1'))`
-	// claimableProofExpr rejects a draft: a task that declared a proof
-	// spec but no regression spec cannot be claimed. SQLite reports a
-	// JSON path's type as NULL when the path is absent; PostgreSQL
-	// answers key presence with ?.
-	claimableProofExpr   = `AND NOT (json_type(t.policy_json, '$.proof') IS NOT NULL AND json_type(t.policy_json, '$.regression_proof') IS NULL)`
-	pgClaimableProofExpr = `AND NOT (t.policy_json::jsonb ? 'proof' AND NOT t.policy_json::jsonb ? 'regression_proof')`
+	// requiredTaskCheckExpr matches a policy carrying at least one required
+	// task check. The stored policy is canonical JSON in a TEXT column on
+	// both engines.
+	requiredTaskCheckExpr   = `EXISTS (SELECT 1 FROM json_each(t.policy_json, '$.task_checks') WHERE json_extract(value, '$.required') = 1)`
+	pgRequiredTaskCheckExpr = `EXISTS (SELECT 1 FROM jsonb_array_elements(t.policy_json::jsonb -> 'task_checks') WHERE value ->> 'required' IN ('true', '1'))`
+	// proofWithoutRegressionExpr matches a policy that declared a proof spec
+	// without its regression proof. SQLite reports a JSON path's type as NULL
+	// when the path is absent; PostgreSQL answers key presence with ?.
+	proofWithoutRegressionExpr   = `(json_type(t.policy_json, '$.proof') IS NOT NULL AND json_type(t.policy_json, '$.regression_proof') IS NULL)`
+	pgProofWithoutRegressionExpr = `(t.policy_json::jsonb ? 'proof' AND NOT t.policy_json::jsonb ? 'regression_proof')`
+	// draftPolicyExpr computes verification.Policy.IsDraft() for a task, so a
+	// listing or summary can derive draft status without transferring the
+	// policy text.
+	draftPolicyExpr   = `CASE WHEN t.kind = 'task' AND (NOT (` + requiredTaskCheckExpr + `) OR ` + proofWithoutRegressionExpr + `) THEN 1 ELSE 0 END`
+	pgDraftPolicyExpr = `CASE WHEN t.kind = 'task' AND (NOT (` + pgRequiredTaskCheckExpr + `) OR ` + pgProofWithoutRegressionExpr + `) THEN 1 ELSE 0 END`
 )
 
 // claimableWhereTemplate is claimableWhere with placeholders for the two
@@ -59,8 +86,8 @@ const claimableWhereTemplate = `
   AND (s.id IS NULL OR vr.status IN ('failed', 'error'))
   AND t.next_eligible_at <= ?
   AND (? = 0 OR t.failures < ?)
-  {TASK_CHECKS}
-  {PROOF}
+  AND {TASK_CHECKS}
+  AND {PROOF}
   AND t.workspace_error = ''`
 
 // recordSelect returns the record query for this transaction's engine: the
@@ -77,9 +104,48 @@ func (t *Tx) recordSelect() string {
 // transaction's engine. It is a pre-filter: the application re-derives the
 // status from the returned facts before claiming.
 func (t *Tx) claimableWhere() string {
-	taskChecks, proof := claimableTaskChecksExpr, claimableProofExpr
+	taskChecks, proof := requiredTaskCheckExpr, "NOT "+proofWithoutRegressionExpr
 	if t.d.isPostgres() {
-		taskChecks, proof = pgClaimableTaskChecksExpr, pgClaimableProofExpr
+		taskChecks, proof = pgRequiredTaskCheckExpr, "NOT "+pgProofWithoutRegressionExpr
 	}
 	return strings.NewReplacer("{TASK_CHECKS}", taskChecks, "{PROOF}", proof).Replace(claimableWhereTemplate)
+}
+
+// taskChecksRequired is the pre-filter for a policy that carries at least
+// one required task check.
+func (t *Tx) taskChecksRequired() string {
+	if t.d.isPostgres() {
+		return pgRequiredTaskCheckExpr
+	}
+	return requiredTaskCheckExpr
+}
+
+// statusSelect returns the narrow status query for this transaction's
+// engine: statusSelectTemplate with the policy facts computed in SQL.
+func (t *Tx) statusSelect() string {
+	hasRequired, draft := requiredTaskCheckExpr, draftPolicyExpr
+	if t.d.isPostgres() {
+		hasRequired, draft = pgRequiredTaskCheckExpr, pgDraftPolicyExpr
+	}
+	return strings.NewReplacer("{HAS_REQUIRED}", hasRequired, "{DRAFT}", draft).Replace(statusSelectTemplate)
+}
+
+// idSet is the predicate suffix for one bound JSON array of task ids:
+// SQLite reads it with json_each, PostgreSQL with jsonb_array_elements_text.
+// The caller supplies the single JSON-array argument.
+func (t *Tx) idSet() string {
+	if t.d.isPostgres() {
+		return `IN (SELECT value FROM jsonb_array_elements_text(?::jsonb))`
+	}
+	return `IN (SELECT value FROM json_each(?))`
+}
+
+// idOrder is the task-id sort expression in byte order, matching Go's
+// string comparison: SQLite's default collation already does; PostgreSQL's
+// locale collation may not.
+func (t *Tx) idOrder() string {
+	if t.d.isPostgres() {
+		return `t.id COLLATE "C"`
+	}
+	return `t.id`
 }

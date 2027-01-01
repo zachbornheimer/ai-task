@@ -430,7 +430,7 @@ func (e *Engine) claimGroupJob(ctx context.Context, pid project.ID, only, within
 		if err != nil {
 			return err
 		}
-		records, err := tx.ListRecords(pid, sqlite.ScopeLive, now, proj.MaxAttempts)
+		records, err := tx.GroupCandidates(pid)
 		if err != nil {
 			return err
 		}

@@ -6,6 +6,7 @@ import (
 	"github.com/zachbornheimer/ai-task/internal/project"
 	"github.com/zachbornheimer/ai-task/internal/sqlite"
 	"github.com/zachbornheimer/ai-task/internal/task"
+	"github.com/zachbornheimer/ai-task/internal/verification"
 )
 
 // board is the read model a listing assembles in one transaction: the
@@ -20,14 +21,20 @@ import (
 // each round trip costs tens of milliseconds over the network, so a
 // thousand-row board pays thousands of them. See the remote-listing
 // regression test for the bound this must hold.
+//
+// Relations are loaded only for the rows the listing shows, and only the
+// relations those rows' views read: a completed row pays for neither check
+// history (unless it has an attempt) nor requirements (unless it is
+// blocked), and a summary loads no relation at all except a group's own
+// children and runs.
 type board struct {
 	tx *sqlite.Tx
-	// records are the listing's own rows; a related task in them resolves
-	// without a query.
+	// records are the rows the listing itself loaded; a related task in
+	// them resolves without a query.
 	records map[task.ID]sqlite.Record
 	// projects is the listing's project cache; nil means none was loaded.
 	projects map[project.ID]project.Project
-	// checkChanges and reqs are the set-based loads of the listed rows'
+	// checkChanges and reqs are the set-based loads of the shown rows'
 	// check history and requirements.
 	checkChanges map[task.ID][]task.CheckChange
 	reqs         map[task.ID][]task.ID
@@ -39,42 +46,109 @@ func emptyBoard(tx *sqlite.Tx) *board {
 	return &board{tx: tx}
 }
 
-// newBoard loads the relations of one listing's records: their check
-// history and their requirements, set-based, in a bounded number of
-// queries. records are the listing's own rows; projects is its project
-// cache, nil when it loaded none.
-func newBoard(tx *sqlite.Tx, records []sqlite.Record, projects map[project.ID]project.Project) (*board, error) {
-	b := &board{tx: tx, projects: projects}
-	b.records = make(map[task.ID]sqlite.Record, len(records))
-	ids := make([]task.ID, len(records))
+// newBoard caches the records and projects a listing already loaded, so a
+// view resolves a related row from memory instead of a query. The relations
+// a view reads are loaded afterwards by preloadTasks and preloadGroups, for
+// the rows the listing shows only.
+func newBoard(tx *sqlite.Tx, records []sqlite.Record, projects map[project.ID]project.Project) *board {
+	b := &board{tx: tx, projects: projects, records: make(map[task.ID]sqlite.Record, len(records))}
 	for i := range records {
-		r := &records[i]
-		b.records[r.Task.ID] = *r
-		ids[i] = r.Task.ID
+		b.records[records[i].Task.ID] = records[i]
 	}
-	changes, err := tx.CheckChangesFor(ids)
+	return b
+}
+
+// preloadTasks loads the relations the shown rows' views read: check
+// history for the rows with an attempt, requirement ids for the blocked
+// rows, and the narrow records of those prerequisites so a blocked view's
+// requires list resolves from memory. Rows that are not shown pay nothing.
+func (b *board) preloadTasks(shown []listed) error {
+	var attempted, blocked []task.ID
+	for i := range shown {
+		m := &shown[i]
+		if m.rec.Attempt != nil {
+			attempted = append(attempted, m.rec.Task.ID)
+		}
+		if m.status == task.StatusBlocked {
+			blocked = append(blocked, m.rec.Task.ID)
+		}
+	}
+	changes, err := b.tx.CheckChangesFor(attempted)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	b.checkChanges = changes
-	reqs, err := tx.RequirementIDsFor(ids)
+	reqs, err := b.tx.RequirementIDsFor(blocked)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	b.reqs = reqs
-	// A listing views every group's members and its own runs: preload both
-	// for the listed groups, the only rows a listing asks for either.
-	var groups []task.ID
+	var related []task.ID
+	seen := map[task.ID]bool{}
+	for _, id := range blocked {
+		for _, req := range reqs[id] {
+			if seen[req] {
+				continue
+			}
+			if _, ok := b.records[req]; ok {
+				continue
+			}
+			seen[req] = true
+			related = append(related, req)
+		}
+	}
+	records, err := b.tx.StatusRecordsByIDs(related)
+	if err != nil {
+		return err
+	}
+	for i := range records {
+		b.records[records[i].Task.ID] = records[i].Record()
+	}
+	return nil
+}
+
+// preloadGroups loads the children and runs of the listed groups set-based,
+// the only relation a group view and its own verification read.
+func (b *board) preloadGroups(groups []sqlite.Record) error {
+	var ids, checkIDs []task.ID
+	for i := range groups {
+		g := &groups[i]
+		ids = append(ids, g.Task.ID)
+		if verification.HasRequired(g.Task.Verification.TaskChecks) {
+			checkIDs = append(checkIDs, g.Task.ID)
+		}
+	}
+	if err := b.tx.PreloadChildren(ids); err != nil {
+		return err
+	}
+	return b.tx.PreloadRuns(checkIDs)
+}
+
+// summaryBoard builds the board a summary reads: its records and projects
+// plus the children and runs of its incomplete groups with checks, the only
+// relations summarize asks for. Check history and task requirements are not
+// loaded: a summary derives status, it renders no view. A board with no
+// incomplete group carrying checks loads no relation at all.
+func summaryBoard(tx *sqlite.Tx, records []sqlite.Record, projects map[project.ID]project.Project) (*board, error) {
+	b := newBoard(tx, records, projects)
+	var groups, runIDs []task.ID
 	for i := range records {
 		r := &records[i]
-		if r.Task.Kind == task.KindGroup {
-			groups = append(groups, r.Task.ID)
+		if r.Task.Kind != task.KindGroup {
+			continue
 		}
+		groups = append(groups, r.Task.ID)
+		if r.CompletedAt == nil && verification.HasRequired(r.Task.Verification.TaskChecks) {
+			runIDs = append(runIDs, r.Task.ID)
+		}
+	}
+	if len(runIDs) == 0 {
+		return b, nil
 	}
 	if err := tx.PreloadChildren(groups); err != nil {
 		return nil, err
 	}
-	if err := tx.PreloadRuns(groups); err != nil {
+	if err := tx.PreloadRuns(runIDs); err != nil {
 		return nil, err
 	}
 	return b, nil

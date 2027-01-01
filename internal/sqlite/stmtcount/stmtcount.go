@@ -16,10 +16,18 @@ import (
 	"sync/atomic"
 )
 
+// Statement is one statement the driver ran, with how many rows it returned
+// and the payload bytes those rows carried. A remote store pays for both.
+type Statement struct {
+	Query string
+	Rows  int
+	Bytes int64
+}
+
 // Counter records what a counting driver saw. It is safe for concurrent use.
 type Counter struct {
 	mu         sync.Mutex
-	statements []string
+	statements []Statement
 	begins     int
 	writeBegin int
 }
@@ -59,11 +67,43 @@ func (c *Counter) Writes() []string {
 	defer c.mu.Unlock()
 	var out []string
 	for _, s := range c.statements {
-		if !isRead(s) {
-			out = append(out, s)
+		if !isRead(s.Query) {
+			out = append(out, s.Query)
 		}
 	}
 	return out
+}
+
+// Details returns a copy of every counted statement with its returned rows
+// and payload bytes.
+func (c *Counter) Details() []Statement {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]Statement, len(c.statements))
+	copy(out, c.statements)
+	return out
+}
+
+// Rows is how many rows every counted query returned.
+func (c *Counter) Rows() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for i := range c.statements {
+		n += c.statements[i].Rows
+	}
+	return n
+}
+
+// Bytes is the payload size of every row every counted query returned.
+func (c *Counter) Bytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var n int64
+	for i := range c.statements {
+		n += c.statements[i].Bytes
+	}
+	return n
 }
 
 func isRead(stmt string) bool {
@@ -75,19 +115,31 @@ func isRead(stmt string) bool {
 	return false
 }
 
-func (c *Counter) statement(q string) {
+// statement appends one statement and returns its index so its returned
+// rows can be accounted against it.
+func (c *Counter) statement(q string) int {
 	c.mu.Lock()
-	c.statements = append(c.statements, q)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	c.statements = append(c.statements, Statement{Query: q})
+	return len(c.statements) - 1
+}
+
+func (c *Counter) row(idx int, bytes int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if idx >= 0 && idx < len(c.statements) {
+		c.statements[idx].Rows++
+		c.statements[idx].Bytes += bytes
+	}
 }
 
 func (c *Counter) begin(readOnly bool) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.begins++
 	if !readOnly {
 		c.writeBegin++
 	}
-	c.mu.Unlock()
 }
 
 var registrations atomic.Int64
@@ -145,12 +197,16 @@ func (c *countingConn) ExecContext(ctx context.Context, q string, args []driver.
 }
 
 func (c *countingConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	c.counter.statement(q)
+	idx := c.counter.statement(q)
 	qr, ok := c.Conn.(driver.QueryerContext)
 	if !ok {
 		return nil, driver.ErrSkip
 	}
-	return qr.QueryContext(ctx, q, args)
+	rows, err := qr.QueryContext(ctx, q, args)
+	if err != nil {
+		return nil, err
+	}
+	return &countingRows{Rows: rows, counter: c.counter, idx: idx}, nil
 }
 
 func (c *countingConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
@@ -158,4 +214,32 @@ func (c *countingConn) PrepareContext(ctx context.Context, q string) (driver.Stm
 		return p.PrepareContext(ctx, q)
 	}
 	return c.Prepare(q)
+}
+
+// countingRows accounts each returned row and its payload bytes to the
+// statement that produced it. The byte count sums the lengths of the
+// variable-width values a row carries (text and blobs); fixed-width
+// numbers are a constant per column and not what drives egress.
+type countingRows struct {
+	driver.Rows
+	counter *Counter
+	idx     int
+}
+
+func (r *countingRows) Next(dest []driver.Value) error {
+	err := r.Rows.Next(dest)
+	if err != nil {
+		return err
+	}
+	var size int64
+	for _, v := range dest {
+		switch x := v.(type) {
+		case string:
+			size += int64(len(x))
+		case []byte:
+			size += int64(len(x))
+		}
+	}
+	r.counter.row(r.idx, size)
+	return nil
 }

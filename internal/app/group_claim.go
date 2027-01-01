@@ -111,7 +111,7 @@ func (e *Engine) groupSummary(ctx context.Context, id task.ID) (Summary, bool, e
 			scope.inside[below[i].Task.ID] = true
 		}
 		records := append([]sqlite.Record{root}, below...)
-		b, err := newBoard(tx, records, nil)
+		b, err := summaryBoard(tx, records, nil)
 		if err != nil {
 			return err
 		}

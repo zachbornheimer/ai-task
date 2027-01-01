@@ -26,17 +26,17 @@ func (e *Engine) PruneWorkspaces(ctx context.Context, pid project.ID) (PruneResu
 		return res, err
 	}
 	now := e.now()
-	var records []sqlite.Record
+	var statuses []sqlite.StatusRecord
 	if err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
 		var err error
-		records, err = tx.ListRecords(pid, sqlite.ScopeAll, now, proj.MaxAttempts)
+		statuses, err = tx.ListStatusRecords(pid, sqlite.ScopeAll, now, proj.MaxAttempts)
 		return err
 	}); err != nil {
 		return res, err
 	}
 	mgr := e.manager(proj)
-	for i := range records {
-		r := &records[i]
+	for i := range statuses {
+		r := statuses[i].Record()
 		if r.Task.Kind != task.KindTask {
 			continue
 		}

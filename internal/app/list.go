@@ -87,18 +87,20 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 				byID[ps[i].ID] = ps[i]
 			}
 		}
-		scope := sqlite.ScopeLive
-		if q.Filter == FilterArchived {
-			scope = sqlite.ScopeAll
-		}
-		records, err := tx.ListRecords(q.ProjectID, scope, now, proj.MaxAttempts)
+		// The listing filters and pages in SQL: it fetches the task rows it
+		// shows and counts the finished rows its history bound left out,
+		// never the whole live board.
+		records, omitted, err := tx.ListTaskPage(q.ProjectID, taskScopeFor(q.Filter), historyLimit(q.Filter, q.Limit), now, proj.MaxAttempts)
 		if err != nil {
 			return err
 		}
-		// The board loads the listed rows' relations set-based, so the loop
-		// below pays no per-row round trip.
-		b, err := newBoard(tx, records, byID)
+		groups, err := tx.GroupRecords(q.ProjectID, q.Filter == FilterArchived)
 		if err != nil {
+			return err
+		}
+		snap.Omitted = omitted
+		b := newBoard(tx, append(append([]sqlite.Record{}, records...), groups...), byID)
+		if err := b.preloadGroups(groups); err != nil {
 			return err
 		}
 		snap.Tasks, snap.Groups = []TaskView{}, []GroupView{}
@@ -119,32 +121,6 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 				}
 			}
 			st := r.Status(now, rp.MaxAttempts)
-			if r.Task.Kind == task.KindGroup {
-				if (q.Filter == FilterArchived) != r.Task.Archived() {
-					continue
-				}
-				prog, err := e.groupProgress(tx, r.Task.ID, rp, now)
-				if err != nil {
-					return err
-				}
-				g := GroupView{ID: r.Task.ID, Key: r.Task.Key, Title: r.Task.Description, ParentID: r.Task.ParentID, Progress: prog, Complete: prog.Total > 0 && prog.Complete == prog.Total, ArchivedAt: r.Task.ArchivedAt, LastError: r.LastError}
-				if verification.HasRequired(r.Task.Verification.TaskChecks) {
-					gv, err := e.groupVerification(tx, *r, rp, now, heads[rp.ID])
-					if err != nil {
-						return err
-					}
-					g.Checks, g.Verification = r.Task.Verification.TaskChecks, &gv
-					g.Complete = r.CompletedAt != nil
-				}
-				if q.Filter == FilterOpen && g.Complete {
-					continue
-				}
-				if q.Filter == FilterComplete && !g.Complete {
-					continue
-				}
-				snap.Groups = append(snap.Groups, g)
-				continue
-			}
 			switch q.Filter {
 			case FilterOpen:
 				if !st.Open() {
@@ -173,9 +149,9 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 			}
 			matched = append(matched, listed{rec: r, proj: rp, status: st})
 		}
-		// Views are built after the bound, so a page of the newest history
-		// costs a page of views, not the whole history's.
-		matched, snap.Omitted = newestHistory(matched, q.Filter, historyLimit(q.Filter, q.Limit))
+		if err := b.preloadTasks(matched); err != nil {
+			return err
+		}
 		for i := range matched {
 			m := &matched[i]
 			v, err := e.buildViewDepth(b, *m.rec, m.proj, now, viewList, heads[m.proj.ID])
@@ -184,6 +160,42 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 			}
 			snap.Tasks = append(snap.Tasks, v)
 		}
+		for i := range groups {
+			r := &groups[i]
+			rp := proj
+			if q.ProjectID == "" {
+				if p, ok := byID[r.Task.ProjectID]; ok {
+					rp = p
+				}
+				if rp.MaxAttempts == 0 {
+					rp.MaxAttempts = project.DefaultMaxAttempts
+				}
+			} else if r.Task.ProjectID != q.ProjectID {
+				if rp, err = b.project(r.Task.ProjectID); err != nil {
+					return err
+				}
+			}
+			prog, err := e.groupProgress(tx, r.Task.ID, rp, now)
+			if err != nil {
+				return err
+			}
+			g := GroupView{ID: r.Task.ID, Key: r.Task.Key, Title: r.Task.Description, ParentID: r.Task.ParentID, Progress: prog, Complete: prog.Total > 0 && prog.Complete == prog.Total, ArchivedAt: r.Task.ArchivedAt, LastError: r.LastError}
+			if verification.HasRequired(r.Task.Verification.TaskChecks) {
+				gv, err := e.groupVerification(tx, *r, rp, now, heads[rp.ID])
+				if err != nil {
+					return err
+				}
+				g.Checks, g.Verification = r.Task.Verification.TaskChecks, &gv
+				g.Complete = r.CompletedAt != nil
+			}
+			if q.Filter == FilterOpen && g.Complete {
+				continue
+			}
+			if q.Filter == FilterComplete && !g.Complete {
+				continue
+			}
+			snap.Groups = append(snap.Groups, g)
+		}
 		if q.ProjectID == "" {
 			return nil
 		}
@@ -191,6 +203,26 @@ func (e *Engine) List(ctx context.Context, q ListQuery) (PlanSnapshot, error) {
 		return err
 	})
 	return snap, err
+}
+
+// taskScopeFor maps a listing filter to the SQL scope that selects its
+// rows. Pre-filter scopes are supersets: the loop re-derives the final
+// status before showing or counting a row.
+func taskScopeFor(f Filter) sqlite.ListScope {
+	switch f {
+	case FilterReady:
+		return sqlite.ScopeClaimable
+	case FilterBlocked:
+		return sqlite.ScopeBlocked
+	case FilterDraft, FilterOpen:
+		return sqlite.ScopeOpen
+	case FilterComplete:
+		return sqlite.ScopeComplete
+	case FilterArchived:
+		return sqlite.ScopeArchived
+	default: // FilterAll and any unrecognized filter: all live rows
+		return sqlite.ScopeLive
+	}
 }
 
 // Show returns the full read model for one task or group by ID or key.
@@ -293,11 +325,15 @@ func (e *Engine) foreignHomes(ctx context.Context, pid project.ID) []project.ID 
 }
 
 func (e *Engine) summaryIn(tx *sqlite.Tx, proj project.Project, heads map[project.ID]targetHead, byID map[project.ID]project.Project) (Summary, error) {
-	records, err := tx.ListRecords(proj.ID, sqlite.ScopeLive, e.now(), proj.MaxAttempts)
+	statuses, err := tx.ListStatusRecords(proj.ID, sqlite.ScopeLive, e.now(), proj.MaxAttempts)
 	if err != nil {
 		return Summary{ProjectID: proj.ID, PlanRev: proj.PlanRev, Counts: map[task.Status]int{}}, err
 	}
-	b, err := newBoard(tx, records, byID)
+	records := make([]sqlite.Record, len(statuses))
+	for i := range statuses {
+		records[i] = statuses[i].Record()
+	}
+	b, err := summaryBoard(tx, records, byID)
 	if err != nil {
 		return Summary{ProjectID: proj.ID, PlanRev: proj.PlanRev, Counts: map[task.Status]int{}}, err
 	}
