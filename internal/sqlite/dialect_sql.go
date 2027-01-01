@@ -66,9 +66,11 @@ const (
 	pgRequiredTaskCheckExpr = `EXISTS (SELECT 1 FROM jsonb_array_elements(t.policy_json::jsonb -> 'task_checks') WHERE value ->> 'required' IN ('true', '1'))`
 	// proofWithoutRegressionExpr matches a policy that declared a proof spec
 	// without its regression proof. SQLite reports a JSON path's type as NULL
-	// when the path is absent; PostgreSQL answers key presence with ?.
+	// when the path is absent; PostgreSQL answers key presence with
+	// jsonb_exists because its ? operator would be rewritten into a bind
+	// parameter.
 	proofWithoutRegressionExpr   = `(json_type(t.policy_json, '$.proof') IS NOT NULL AND json_type(t.policy_json, '$.regression_proof') IS NULL)`
-	pgProofWithoutRegressionExpr = `(t.policy_json::jsonb ? 'proof' AND NOT t.policy_json::jsonb ? 'regression_proof')`
+	pgProofWithoutRegressionExpr = `(jsonb_exists(t.policy_json::jsonb, 'proof') AND NOT jsonb_exists(t.policy_json::jsonb, 'regression_proof'))`
 	// draftPolicyExpr computes verification.Policy.IsDraft() for a task, so a
 	// listing or summary can derive draft status without transferring the
 	// policy text.
