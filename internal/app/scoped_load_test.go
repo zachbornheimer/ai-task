@@ -1,13 +1,16 @@
 package app_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachbornheimer/ai-task/internal/app"
+	"github.com/zachbornheimer/ai-task/internal/fault"
 	"github.com/zachbornheimer/ai-task/internal/must"
 	"github.com/zachbornheimer/ai-task/internal/plan"
 	"github.com/zachbornheimer/ai-task/internal/project"
@@ -262,5 +265,39 @@ func TestScopedLoadArchivedTasksPreloadLiveParents(t *testing.T) {
 	}
 	if full := statementsWhere(counter, "t.constraints_json"); full > 2 {
 		t.Fatalf("archived listing issued %d full-record queries for %d rows; want at most 2 (page and groups), parents preloaded", full, n)
+	}
+}
+
+// TestScopedLoadClaimWaitUsesHomeAttemptLimit: the board-wide summary that
+// a waiting claim consults must derive each task's exhausted state with its
+// home project's attempt limit, not the board default. A task with two
+// failures in a one-attempt project is exhausted, so Claim(Wait: true) must
+// report STALLED at once rather than wait forever thinking it is claimable.
+func TestScopedLoadClaimWaitUsesHomeAttemptLimit(t *testing.T) {
+	clearRemoteStore(t)
+	f := newFixture(t)
+	home, err := f.e.Project(f.ctx, f.proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home.MaxAttempts = 1
+	if err := f.e.UpdateProject(f.ctx, home); err != nil {
+		t.Fatal(err)
+	}
+	id := f.add("spent")
+	f.sql(`UPDATE tasks SET failures = 2 WHERE id = ?`, id)
+	if st := f.status(string(id)); st != task.StatusNeedsAttention {
+		t.Fatalf("fixture task status = %s, want needs_attention (2 failures, limit 1)", st)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = f.e.Claim(ctx, app.ClaimRequest{Wait: true})
+	elapsed := time.Since(start)
+	if fault.CodeOf(err) != fault.CodeStalled {
+		t.Fatalf("Claim(Wait) returned %v (code %q) after %s; want STALLED at once, not waiting out the context", err, fault.CodeOf(err), elapsed.Round(time.Millisecond))
+	}
+	if elapsed > time.Second {
+		t.Fatalf("Claim(Wait) reported STALLED after %s; should report at once", elapsed.Round(time.Millisecond))
 	}
 }

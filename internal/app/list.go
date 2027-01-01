@@ -362,15 +362,19 @@ func (e *Engine) summarize(b *board, proj project.Project, records []sqlite.Reco
 	var epicErrors, outsideReasons, emptyEpics []string
 	for i := range records {
 		r := &records[i]
-		if r.Task.Kind == task.KindGroup && verification.HasRequired(r.Task.Verification.TaskChecks) && r.CompletedAt == nil {
-			rp := proj
-			if p, ok := byID[r.Task.ProjectID]; ok {
-				rp = p
-			} else if r.Task.ProjectID != proj.ID {
-				if rp, err = b.project(r.Task.ProjectID); err != nil {
-					return s, err
-				}
+		// A task's attempt limit belongs to its home project: a board-wide
+		// summary and a member-project summary both see tasks whose homes
+		// differ from the summary's project, and status derivation must use
+		// the home limit (as the listing and claim pre-filter do).
+		rp := proj
+		if p, ok := byID[r.Task.ProjectID]; ok {
+			rp = p
+		} else if r.Task.ProjectID != proj.ID {
+			if rp, err = b.project(r.Task.ProjectID); err != nil {
+				return s, err
 			}
+		}
+		if r.Task.Kind == task.KindGroup && verification.HasRequired(r.Task.Verification.TaskChecks) && r.CompletedAt == nil {
 			gv, err := e.groupVerification(tx, *r, rp, n, heads[rp.ID])
 			if err != nil {
 				return s, err
@@ -414,7 +418,7 @@ func (e *Engine) summarize(b *board, proj project.Project, records []sqlite.Reco
 		if r.Task.Kind != task.KindTask {
 			continue
 		}
-		st := r.Status(n, proj.MaxAttempts)
+		st := r.Status(n, rp.MaxAttempts)
 		s.Total++
 		s.Counts[st]++
 		if st.Open() {
@@ -437,7 +441,7 @@ func (e *Engine) summarize(b *board, proj project.Project, records []sqlite.Reco
 		case st == task.StatusAwaitingVerification:
 			s.Active++
 		case st == task.StatusNeedsAttention:
-			switch facts := r.Facts(n, proj.MaxAttempts); {
+			switch facts := r.Facts(n, rp.MaxAttempts); {
 			case facts.Exhausted:
 				exhausted++
 			default:
