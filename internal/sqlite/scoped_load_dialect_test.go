@@ -172,8 +172,37 @@ func TestScopedLoadReadyHonorsHomeAttemptLimit(t *testing.T) {
 	}
 }
 
-// scopedLoadCheckStatuses compares
-// derived from the full record, which parses the stored policy in Go: the
+// TestScopedLoadNULPolicyRunsOnPostgres: a policy string containing a NUL
+// character is stored in JSON as the escape \u0000. PostgreSQL's jsonb type
+// rejects that escape (SQLSTATE 22P05), while the json type keeps it, so
+// reads of an already-stored policy must not cast it to jsonb. Go parses
+// the stored JSON normally; status, claim and group reads must agree with it.
+func TestScopedLoadNULPolicyRunsOnPostgres(t *testing.T) {
+	for name, s := range scopedLoadStores(t) {
+		t.Run(name, func(t *testing.T) {
+			now := scopedLoadClock()
+			scopedLoadProject(t, s, "proj-nul", project.DefaultMaxAttempts, now)
+			scopedLoadTask(t, s, "at-nul", "proj-nul", "task", `{"task_checks":[{"id":"u","command":["a\u0000b"],"required":true}]}`, 0, now)
+			got := scopedLoadCheckStatuses(t, s, "proj-nul", now)
+			if got["at-nul"] != task.StatusReady {
+				t.Errorf("NUL policy task status = %s, want ready", got["at-nul"])
+			}
+			must.OK(t, s.Read(context.Background(), func(tx *Tx) error {
+				cands, err := tx.ListRecords("proj-nul", ScopeClaimable, now, project.DefaultMaxAttempts)
+				if err != nil {
+					return err
+				}
+				if len(cands) != 1 || cands[0].Task.ID != "at-nul" {
+					t.Errorf("claimable = %v, want at-nul", cands)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+// scopedLoadCheckStatuses compares every narrow status row with the status
+// derived from the full record
 // SQL policy flags must agree with verification.Policy on every row.
 func scopedLoadCheckStatuses(t *testing.T, s *Store, pid string, now time.Time) map[task.ID]task.Status {
 	t.Helper()
