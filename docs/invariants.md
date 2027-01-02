@@ -61,6 +61,9 @@ claimed and verifying.
   for every state the engine produces.
   (`TestClaimablePrefilterMatchesDerivedStatus`)
   (`TestWaitingClaimDoneAndStalled`)
+- A live claim whose workspace was removed is taken over by task id at once,
+  only on the host that set the workspace up; the old token is powerless.
+  (`TestClaimTakesOverRemovedWorktree`, `TestClaimKeepsWorktreeNotProvenGone`)
 - Release keeps the handoff; `--failed` counts a failure and applies the
   cooldown; exhausted tasks need a planner reset. (`TestReleaseAndCooldown`)
 - One unusable worktree never blocks the queue: the task is marked

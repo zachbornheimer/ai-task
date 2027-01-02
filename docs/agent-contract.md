@@ -388,7 +388,10 @@ Quarantined directories are removed when the task completes; `atask prune`
 removes them for idle tasks and removes the worktrees of complete and
 archived tasks (branches are kept; a live claim's worktree is never
 touched).
-A lost token is a stuck task until the lease expires; that is by design.
+A lost token is a stuck task until the lease expires; that is by design. The
+exception is a removed workspace: on the host that set it up, `atask claim ID`
+or, for a repository task, `atask verify complete ID` takes the task over at
+once.
 
 ## The tiny agent prompt
 ```
