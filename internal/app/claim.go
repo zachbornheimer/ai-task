@@ -145,6 +145,10 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 			return s, nil
 		}
 	}
+	var removed int64
+	if req.TaskID != nil {
+		removed = e.removedAttempt(ctx, *req.TaskID)
+	}
 	now := e.now()
 	token := execution.NewToken()
 	var sess Session
@@ -161,6 +165,11 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 			}
 			if proj, err = tx.GetProject(r.Task.ProjectID); err != nil {
 				return err
+			}
+			if a := r.Attempt; a != nil && a.ID == removed && a.LeaseActive(now) {
+				if r, err = supersedeRemoved(tx, r, now); err != nil {
+					return err
+				}
 			}
 			// An explicit claim is the retry path for a task whose worktree
 			// could not be prepared: the caller decided to try again.
@@ -262,6 +271,7 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 			return Session{}, err
 		}
 		sess.LeaseUntil = expires
+		e.recordProvision(sess.Task.ID, attempt.Seq, dir)
 		if err := e.storeRootlessToken(sess); err != nil {
 			return Session{}, err
 		}
@@ -340,6 +350,7 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 	}); err != nil {
 		return Session{}, err
 	}
+	e.recordProvision(sess.Task.ID, attempt.Seq, info.Path)
 	sess.LeaseUntil = expires
 	sess.Workspace, sess.Branch, sess.WorkspaceDirty, sess.QuarantinedWorkspace = info.Path, info.Branch, info.Dirty, info.Quarantined
 	sess.TargetBranch, sess.Regression = proj.TargetBranch, regressionChecks(sess.Task.Regression)

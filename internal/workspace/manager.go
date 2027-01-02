@@ -106,6 +106,14 @@ func (m Manager) EnsureTask(ctx context.Context, taskID string, base string, qua
 	if err != nil {
 		return info, err
 	}
+	// A worktree removed without Git is still registered and holds the branch:
+	// drop the registration so the branch gets a worktree again.
+	if existing != "" && Missing(existing) {
+		if err := gitRetry(ctx, m.Repo, "worktree", "remove", "--force", existing); err != nil {
+			return info, fault.Wrap(err, fault.CodeNotReady, "unregister removed worktree %s", existing)
+		}
+		existing = ""
+	}
 	if existing != "" {
 		info.Path = existing
 		if st, err := Inspect(ctx, info.Path); err == nil {

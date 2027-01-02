@@ -384,7 +384,12 @@ func runVerify(ctx context.Context, c *ctxt, args []string) error {
 	if err != nil {
 		return usage("%v", err)
 	}
-	tok, err := c.token(ctx, c.args[1:])
+	var tok execution.Token
+	if mode == verification.ModeComplete && !*reverify && len(c.args) == 2 && task.IsID(c.args[1]) {
+		tok, err = c.takeOverRemoved(ctx, task.ID(c.args[1]))
+	} else {
+		tok, err = c.token(ctx, c.args[1:])
+	}
 	if err != nil {
 		return err
 	}
@@ -549,6 +554,22 @@ func init() {
 	register("context", "operating contract, or worker handoff for a task id", runContext)
 }
 
+// takeOverRemoved is `verify complete ID`: the board's live claim of id whose
+// workspace was removed is taken over, and its new token is used directly.
+func (c *ctxt) takeOverRemoved(ctx context.Context, id task.ID) (execution.Token, error) {
+	e, err := c.engine(ctx)
+	if err != nil {
+		return "", err
+	}
+	s, err := e.ClaimRemoved(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	// Said before the checks run: if they fail, the claim continues there.
+	say(c.env.Stderr, "%s: workspace was removed; taken over as attempt %d in %s\n", id, s.AttemptSeq, s.Workspace)
+	return s.Token, nil
+}
+
 // findGroup resolves the project and engine when ref names a group. Any
 // lookup failure means ref is not a group, so the caller tries it as a token.
 func (c *ctxt) findGroup(ctx context.Context, ref string) (project.ID, *app.Engine, bool) {
@@ -578,5 +599,5 @@ func strayArgument(arg string) error {
 	if task.IsID(arg) {
 		what = "a task id"
 	}
-	return usage("%q is %s, not a session token: quote flag values (--done \"two words\"); the token comes from the task worktree, ATASK_SESSION, or one positional TOKEN (or '-' for stdin); log and verify act on the claimed task and take no task id", arg, what)
+	return usage("%q is %s, not a session token: quote flag values (--done \"two words\"); the token comes from the task worktree, ATASK_SESSION, or one positional TOKEN (or '-' for stdin); log and verify act on the claimed task and take no task id (except `verify complete ID` for a removed workspace)", arg, what)
 }
