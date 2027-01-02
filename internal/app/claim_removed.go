@@ -43,7 +43,7 @@ func (e *Engine) removedAttempt(ctx context.Context, id task.ID) (attempt int64,
 		proj, err = tx.GetProject(r.Task.ProjectID)
 		return err
 	})
-	if err != nil || a == nil ||
+	if err != nil || a == nil || !a.LeaseActive(e.now()) || a.WorkspacePath == "" || !e.provisions().Has(string(id), a.Seq, a.WorkspacePath) {
 		return 0, false, err
 	}
 	if proj.Rootless() {
