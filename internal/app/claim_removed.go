@@ -31,10 +31,10 @@ func (e *Engine) recordProvision(id task.ID, seq int, dir string) {
 // workspace and that workspace has since been removed, else 0; rootless reports
 // that the workspace was the claiming directory itself. It runs Git, so
 // it is called outside any transaction.
-func (e *Engine) removedAttempt(ctx context.Context, id task.ID) (attempt int64, rootless bool) {
+func (e *Engine) removedAttempt(ctx context.Context, id task.ID) (attempt int64, rootless bool, err error) {
 	var a *execution.Attempt
 	var proj project.Project
-	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
+	err = e.store.Read(ctx, func(tx *sqlite.Tx) error {
 		r, err := tx.GetRecord(id)
 		if err != nil {
 			return err
@@ -43,18 +43,17 @@ func (e *Engine) removedAttempt(ctx context.Context, id task.ID) (attempt int64,
 		proj, err = tx.GetProject(r.Task.ProjectID)
 		return err
 	})
-	// An unreadable task is reported by the claim itself.
-	if err != nil || a == nil || !a.LeaseActive(e.now()) || a.WorkspacePath == "" || !e.provisions().Has(string(id), a.Seq, a.WorkspacePath) {
-		return 0, false
+	if err != nil || a == nil ||
+		return 0, false, err
 	}
 	if proj.Rootless() {
 		if !workspace.Missing(a.WorkspacePath) {
-			return 0, false
+			return 0, false, nil
 		}
 	} else if !e.manager(proj).Removed(ctx, workspace.TaskBranch(string(id)), a.WorkspacePath) {
-		return 0, false
+		return 0, false, nil
 	}
-	return a.ID, proj.Rootless()
+	return a.ID, proj.Rootless(), nil
 }
 
 // supersedeRemoved ends r's attempt, found removed, and returns the task as it
@@ -76,7 +75,10 @@ func supersedeRemoved(tx *sqlite.Tx, r sqlite.Record, now time.Time) (sqlite.Rec
 // refused: its new attempt would run the checks in whatever directory the
 // caller is in, so the caller has to choose that directory by claiming there.
 func (e *Engine) ClaimRemoved(ctx context.Context, id task.ID) (Session, error) {
-	attempt, rootless := e.removedAttempt(ctx, id)
+	attempt, rootless, err := e.removedAttempt(ctx, id)
+	if err != nil {
+		return Session{}, err
+	}
 	if rootless {
 		return Session{}, fault.New(fault.CodeConflict, "%s ran in a directory that was removed: run `atask claim %s` from the directory that holds the work, then `atask verify complete`", id, id)
 	}

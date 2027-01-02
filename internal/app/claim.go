@@ -147,7 +147,8 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 	}
 	var removed int64
 	if req.TaskID != nil {
-		removed, _ = e.removedAttempt(ctx, *req.TaskID)
+		// The claim below reports an unreadable task itself.
+		removed, _, _ = e.removedAttempt(ctx, *req.TaskID)
 	}
 	now := e.now()
 	token := execution.NewToken()

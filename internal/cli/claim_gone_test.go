@@ -105,6 +105,9 @@ func TestVerifyCompleteByTaskIDOfRemovedWorktree(t *testing.T) {
 	if code, out := b.run(b.repo, "verify", "complete", id); code == ExitOK || !strings.Contains(out, "`atask claim "+id+"`") {
 		t.Fatalf("verify complete of a present worktree: %d %s", code, out)
 	}
+	if code, out := b.run(b.repo, "verify", "complete", "at-zzzzzz"); code == ExitOK || strings.Contains(out, "removed workspace") {
+		t.Fatalf("verify complete of an unknown task: %d %s", code, out)
+	}
 	removeDir(t, ws)
 	code, out := b.run(b.repo, "--json", "verify", "complete", id)
 	if code != ExitOK || !strings.Contains(out, `"completed":true`) {
