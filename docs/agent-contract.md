@@ -390,7 +390,8 @@ archived tasks (branches are kept; a live claim's worktree is never
 touched).
 A lost token is a stuck task until the lease expires; that is by design. The
 exception is a removed workspace: on the host that set it up, `atask claim ID`
-or `atask verify complete ID` takes the task over at once.
+or, for a repository task, `atask verify complete ID` takes the task over at
+once.
 
 ## The tiny agent prompt
 ```

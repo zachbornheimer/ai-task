@@ -147,7 +147,7 @@ func (e *Engine) claimOnce(ctx context.Context, req ClaimRequest, lease time.Dur
 	}
 	var removed int64
 	if req.TaskID != nil {
-		removed = e.removedAttempt(ctx, *req.TaskID)
+		removed, _ = e.removedAttempt(ctx, *req.TaskID)
 	}
 	now := e.now()
 	token := execution.NewToken()

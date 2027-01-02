@@ -28,9 +28,10 @@ func (e *Engine) recordProvision(id task.ID, seq int, dir string) {
 }
 
 // removedAttempt is the id of the task's open attempt when this host set up its
-// workspace and that workspace has since been removed, else 0. It runs Git, so
+// workspace and that workspace has since been removed, else 0; rootless reports
+// that the workspace was the claiming directory itself. It runs Git, so
 // it is called outside any transaction.
-func (e *Engine) removedAttempt(ctx context.Context, id task.ID) int64 {
+func (e *Engine) removedAttempt(ctx context.Context, id task.ID) (attempt int64, rootless bool) {
 	var a *execution.Attempt
 	var proj project.Project
 	err := e.store.Read(ctx, func(tx *sqlite.Tx) error {
@@ -44,16 +45,16 @@ func (e *Engine) removedAttempt(ctx context.Context, id task.ID) int64 {
 	})
 	// An unreadable task is reported by the claim itself.
 	if err != nil || a == nil || !a.LeaseActive(e.now()) || a.WorkspacePath == "" || !e.provisions().Has(string(id), a.Seq, a.WorkspacePath) {
-		return 0
+		return 0, false
 	}
 	if proj.Rootless() {
 		if !workspace.Missing(a.WorkspacePath) {
-			return 0
+			return 0, false
 		}
 	} else if !e.manager(proj).Removed(ctx, workspace.TaskBranch(string(id)), a.WorkspacePath) {
-		return 0
+		return 0, false
 	}
-	return a.ID
+	return a.ID, proj.Rootless()
 }
 
 // supersedeRemoved ends r's attempt, found removed, and returns the task as it
@@ -71,9 +72,15 @@ func supersedeRemoved(tx *sqlite.Tx, r sqlite.Record, now time.Time) (sqlite.Rec
 }
 
 // ClaimRemoved takes over the live claim of id only when its workspace was
-// removed; the task id alone grants nothing otherwise.
+// removed; the task id alone grants nothing otherwise. A rootless task is
+// refused: its new attempt would run the checks in whatever directory the
+// caller is in, so the caller has to choose that directory by claiming there.
 func (e *Engine) ClaimRemoved(ctx context.Context, id task.ID) (Session, error) {
-	if e.removedAttempt(ctx, id) == 0 {
+	attempt, rootless := e.removedAttempt(ctx, id)
+	if rootless {
+		return Session{}, fault.New(fault.CodeConflict, "%s ran in a directory that was removed: run `atask claim %s` from the directory that holds the work, then `atask verify complete`", id, id)
+	}
+	if attempt == 0 {
 		return Session{}, fault.New(fault.CodeConflict, "%s has no removed workspace to take over: run `atask verify complete` without an id from its workspace, or `atask claim %s` first if it is not claimed", id, id)
 	}
 	return e.Claim(ctx, ClaimRequest{TaskID: &id})

@@ -139,6 +139,10 @@ func TestClaimTakesOverRemovedRootlessDirectory(t *testing.T) {
 	b := goneBoard{t: t, db: filepath.Join(t.TempDir(), "at.db"), repo: t.TempDir()}
 	id, ws, _ := b.claimed("rootless")
 	removeDir(t, ws)
+	// Completing by id would run the checks in an unrelated directory.
+	if code, out := b.run(t.TempDir(), "verify", "complete", id); code == ExitOK || !strings.Contains(out, "`atask claim "+id+"`") {
+		t.Fatalf("verify complete: %d %s", code, out)
+	}
 	if code, out := b.run(t.TempDir(), "claim", id); code != ExitOK || !strings.Contains(out, "(attempt 2)") {
 		t.Fatalf("claim: %d %s", code, out)
 	}
